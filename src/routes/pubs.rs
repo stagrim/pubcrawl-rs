@@ -1,13 +1,13 @@
 use std::{collections::hash_map::Iter, ops::Div};
 
 use axum::{extract::State, response::IntoResponse};
-use maud::{Markup, html};
+use maud::{Markup, PreEscaped, html};
 use uuid::Uuid;
 
 use crate::{
     AppState,
     r#pub::{Pub, Queue},
-    routes::utils::{base_templates, theme_extractor::ExplicitTheme},
+    routes::utils::{base_templates, ids, theme_extractor::ExplicitTheme},
 };
 
 pub async fn pubs(
@@ -22,8 +22,8 @@ pub async fn pubs(
     base_templates::base(
         theme,
         html! {
-            div id="pubs" hx-sse:connect={"/pub-updates?v="(version)} {
-                (maud::PreEscaped(rendered_pubs.as_ref()))
+            div id=(ids::PUBS_LIST) hx-sse:connect={"/pub-updates?v="(version)} {
+                (PreEscaped(rendered_pubs.as_ref()))
             }
         },
     )
@@ -56,17 +56,17 @@ pub fn pub_markup(key: &Uuid, p: &Pub, weight: isize) -> Markup {
             }
             style={"background-color:"(p.color)}
             data-id=(key)
-            id={"pub-card-"(key)}
+            id=(ids::pub_card(key))
         {
-            input type="hidden" name="item" value=(weight) id={"pub-value-"(key)};
+            (pub_weight_input(key, weight))
             div class="card-body" {
                 div class="card-header flex flex-row justify-between" {
                     h2 class="card-title text-xl" {
                         (&p.name)
                     }
                     div class="flex flex-col" {
-                        p id={"pub-"(key)} class="text-2xl font-bold" {
-                            span id={(key)"-count"} {(p.count)}"/"(p.capacity)
+                        p class="text-2xl font-bold" {
+                            (pub_count_span(key, p.count))"/"(p.capacity)
                         }
                     }
                 }
@@ -81,9 +81,21 @@ pub fn pub_markup(key: &Uuid, p: &Pub, weight: isize) -> Markup {
     }
 }
 
-pub fn pub_queue(key: &Uuid, queue: &Queue) -> Markup {
+fn pub_weight_input(key: &Uuid, weight: isize) -> Markup {
     html! {
-        div id={ "pub-"(key)"-queue" } class="flex flex-row items-center" {
+        input type="hidden" name="item" value=(weight) id=(ids::pub_weight(key));
+    }
+}
+
+fn pub_count_span(key: &Uuid, count: usize) -> Markup {
+    html! {
+        span id=(ids::pub_count(key)) { (count) }
+    }
+}
+
+fn pub_queue(key: &Uuid, queue: &Queue) -> Markup {
+    html! {
+        div id=(ids::pub_queue(key)) class="flex flex-row items-center" {
             span class="text-nowrap whitespace-pre" { "Queue: "(queue) }
             @let bg_color = match queue {
                 Queue::Short => "--color-success",
@@ -95,10 +107,62 @@ pub fn pub_queue(key: &Uuid, queue: &Queue) -> Markup {
     }
 }
 
-pub fn pub_progress_bar(key: &Uuid, count: usize, capacity: usize) -> Markup {
+fn pub_progress_bar(key: &Uuid, count: usize, capacity: usize) -> Markup {
     html! {
-        div class="rs-progress h-3" id={ "pub-"(key)"-pb" } role="progressbar" aria-valuemin=(count) aria-valuemax=(capacity) aria-valuenow="0" aria-labelledby="pblabel" {
-            div id={"pub-"(key)"-pb-inner"} class="rs-progress-bar" style={"width:"((count as f32).div(capacity as f32) * 100f32)"%"} {}
+        div class="rs-progress h-3" id=(ids::pub_progress(key)) role="progressbar" aria-valuemin=(count) aria-valuemax=(capacity) aria-valuenow="0" aria-labelledby="pblabel" {
+            div id=(ids::pub_progress_inner(key)) class="rs-progress-bar" style={"width:"((count as f32).div(capacity as f32) * 100f32)"%"} {}
+        }
+    }
+}
+
+pub fn pubs_list_partial(rendered_pubs: &str) -> Markup {
+    html! {
+        hx-partial id=(ids::PUBS_LIST) {
+            (PreEscaped(rendered_pubs))
+        }
+    }
+}
+
+pub fn pub_append_partial(key: &Uuid, p: &Pub) -> Markup {
+    html! {
+        hx-partial id=(ids::PUBS_LIST) hx-swap="append" {
+            (pub_markup(key, p, pub_order_weight(p)))
+        }
+    }
+}
+
+pub fn pub_card_replace_partial(key: &Uuid, p: &Pub) -> Markup {
+    html! {
+        hx-partial id=(ids::pub_card(key)) hx-swap="outerHTML" {
+            (pub_markup(key, p, pub_order_weight(p)))
+        }
+    }
+}
+
+pub fn pub_card_delete_partial(key: &Uuid) -> Markup {
+    html! {
+        hx-partial id=(ids::pub_card(key)) hx-swap="delete" {}
+    }
+}
+
+pub fn pub_count_partial(key: &Uuid, count: usize, capacity: usize, weight: isize) -> Markup {
+    html! {
+        hx-partial id=(ids::pub_weight(key)) hx-swap="outerHTML" {
+            (pub_weight_input(key, weight))
+        }
+        hx-partial id=(ids::pub_count(key)) hx-swap="textContent" {
+            (count)
+        }
+        hx-partial id=(ids::pub_progress(key)) hx-swap="outerHTML" {
+            (pub_progress_bar(key, count, capacity))
+        }
+    }
+}
+
+pub fn pub_queue_partial(key: &Uuid, queue: &Queue) -> Markup {
+    html! {
+        hx-partial id=(ids::pub_queue(key)) hx-swap="outerHTML" {
+            (pub_queue(key, queue))
         }
     }
 }

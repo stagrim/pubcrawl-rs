@@ -17,7 +17,9 @@ use crate::{
     AppState,
     r#pub::{PubBroadcast, PubChange},
     routes::{
-        count::{AuthenticatedPub, queue_markup},
+        count::{
+            AuthenticatedPub, count_queue_partial, count_snapshot_partial, count_value_partial,
+        },
         sse::pubs::VersionQuery,
     },
 };
@@ -40,15 +42,9 @@ pub async fn count(
         let cache = pubs.read().await;
         if client_version != Some(cache.version) {
             let evt = cache.map.get(&key).map(|p| {
-                Ok(Event::default().id(cache.version.to_string()).data(
-                    html! {
-                        hx-partial id="count-title" { (&p.name) }
-                        hx-partial id="count-value" { (p.count) }
-                        hx-partial id="count-capacity" { (p.capacity) }
-                        hx-partial id="count-queue" { (queue_markup(&key, &p.queue)) }
-                    }
-                    .into_string(),
-                ))
+                Ok(Event::default()
+                    .id(cache.version.to_string())
+                    .data(count_snapshot_partial(&key, p).into_string()))
             });
             (evt, cache.version)
         } else {
@@ -75,27 +71,13 @@ pub async fn count(
             async move {
                 let version_id = broadcast.version.to_string();
                 let snippet = match broadcast.change {
-                    PubChange::Count(_, count) => html! {
-                        hx-partial id="count-value" { (count) }
-                    },
-                    PubChange::Queue(key, queue) => html! {
-                        hx-partial id="count-queue" { (queue_markup(&key, &queue)) }
-                    },
-                    PubChange::UpdateEntirePub(key, p) => html! {
-                        hx-partial id="count-title" { (p.name) }
-                        hx-partial id="count-value" { (p.count) }
-                        hx-partial id="count-capacity" { (p.capacity) }
-                        hx-partial id="count-queue" { (queue_markup(&key, &p.queue)) }
-                    },
+                    PubChange::Count(_, count) => count_value_partial(count),
+                    PubChange::Queue(key, queue) => count_queue_partial(&key, &queue),
+                    PubChange::UpdateEntirePub(key, p) => count_snapshot_partial(&key, &p),
                     PubChange::Reload => {
                         let cache = pubs.read().await;
                         if let Some(p) = cache.map.get(&key) {
-                            html! {
-                                hx-partial id="count-title" { (&p.name) }
-                                hx-partial id="count-value" { (p.count) }
-                                hx-partial id="count-capacity" { (p.capacity) }
-                                hx-partial id="count-queue" { (queue_markup(&key, &p.queue)) }
-                            }
+                            count_snapshot_partial(&key, p)
                         } else {
                             html! {}
                         }

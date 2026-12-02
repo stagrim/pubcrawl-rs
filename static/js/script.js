@@ -5,7 +5,7 @@ document.addEventListener("htmx:after:settle", function () {
     clearTimeout(debounceTimeout);
 
     debounceTimeout = setTimeout(() => {
-        const pubsList = document.getElementById("pubs");
+        const pubsList = document.getElementById("pubs-list");
         if (!pubsList) {
             return;
         }

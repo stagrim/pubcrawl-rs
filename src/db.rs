@@ -1,13 +1,15 @@
 use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
-use maud::html;
 use redis::{PushInfo, Value, aio::ConnectionManager};
 use tokio::sync::{RwLock, broadcast::Sender, mpsc::UnboundedReceiver};
 use uuid::Uuid;
 
 use crate::{
     r#pub::{Pub, PubBroadcast, PubChange, PubEvent, PubsCache},
-    routes::pubs::{pub_markup, pub_order_weight, pub_progress_bar, pub_queue, pubs_markup},
+    routes::pubs::{
+        pub_append_partial, pub_card_delete_partial, pub_card_replace_partial, pub_count_partial,
+        pub_order_weight, pub_queue_partial, pubs_list_partial, pubs_markup,
+    },
 };
 
 pub const PUBLISH_EVENT_LUA: &str = r#"
@@ -50,13 +52,8 @@ pub async fn start_background_thread(
                     if let Some((version, loaded)) = fetch_all_pubs(&mut con).await {
                         let rendered_pubs: Arc<str> =
                             pubs_markup(loaded.iter()).into_string().into();
-                        let pubs_html: Arc<str> = html! {
-                            hx-partial id="pubs" {
-                                (maud::PreEscaped(rendered_pubs.as_ref()))
-                            }
-                        }
-                        .into_string()
-                        .into();
+                        let pubs_html: Arc<str> =
+                            pubs_list_partial(rendered_pubs.as_ref()).into_string().into();
                         {
                             let mut cache = pubs.write().await;
                             cache.map = loaded;
@@ -100,13 +97,10 @@ pub async fn start_background_thread(
                                 {
                                     let rendered_pubs: Arc<str> =
                                         pubs_markup(loaded.iter()).into_string().into();
-                                    let html_str: Arc<str> = html! {
-                                        hx-partial id="pubs" {
-                                            (maud::PreEscaped(rendered_pubs.as_ref()))
-                                        }
-                                    }
-                                    .into_string()
-                                    .into();
+                                    let html_str: Arc<str> =
+                                        pubs_list_partial(rendered_pubs.as_ref())
+                                            .into_string()
+                                            .into();
                                     let mut cache = pubs.write().await;
                                     cache.map = loaded;
                                     cache.version = loaded_version;
@@ -123,29 +117,16 @@ pub async fn start_background_thread(
                                             p.count = *count;
                                             let weight = pub_order_weight(p);
                                             let capacity = p.capacity;
-                                            html! {
-                                                hx-partial id={"pub-value-"(key)} hx-swap="outerHTML" {
-                                                    input type="hidden" name="item" value=(weight) id={"pub-value-"(key)};
-                                                }
-                                                hx-partial id={(key)"-count"} { (count) }
-                                                hx-partial id={"pub-"(key)"-pb"} hx-swap="outerHTML" {
-                                                    (pub_progress_bar(key, *count, capacity))
-                                                }
-                                            }
-                                            .into_string()
-                                            .into()
+                                            pub_count_partial(key, *count, capacity, weight)
+                                                .into_string()
+                                                .into()
                                         } else {
                                             continue;
                                         }
                                     }
                                     PubChange::NewPub(key, p) => {
-                                        let snippet = html! {
-                                            hx-partial id="pubs" hx-swap="beforeend" {
-                                                (pub_markup(key, p, pub_order_weight(p)))
-                                            }
-                                        }
-                                        .into_string()
-                                        .into();
+                                        let snippet =
+                                            pub_append_partial(key, p).into_string().into();
                                         cache.map.insert(*key, p.clone());
                                         snippet
                                     }
@@ -153,22 +134,12 @@ pub async fn start_background_thread(
                                         if let Some(p) = cache.map.get_mut(key) {
                                             p.queue = queue.clone();
                                         }
-                                        html! {
-                                            hx-partial id={"pub-"(key)"-queue"} hx-swap="outerHTML" {
-                                                (pub_queue(key, queue))
-                                            }
-                                        }
-                                        .into_string()
-                                        .into()
+                                        pub_queue_partial(key, queue).into_string().into()
                                     }
                                     PubChange::UpdateEntirePub(key, updated_pub) => {
-                                        let snippet = html! {
-                                            hx-partial id={"pub-card-"(key)} hx-swap="outerHTML" {
-                                                (pub_markup(key, updated_pub, pub_order_weight(updated_pub)))
-                                            }
-                                        }
-                                        .into_string()
-                                        .into();
+                                        let snippet = pub_card_replace_partial(key, updated_pub)
+                                            .into_string()
+                                            .into();
                                         cache.map.insert(*key, updated_pub.clone());
                                         snippet
                                     }
@@ -176,19 +147,9 @@ pub async fn start_background_thread(
                                         if let Some(p) = cache.map.get_mut(key) {
                                             p.active = *active;
                                             if *active {
-                                                html! {
-                                                    hx-partial id="pubs" hx-swap="beforeend" {
-                                                        (pub_markup(key, p, pub_order_weight(p)))
-                                                    }
-                                                }
-                                                .into_string()
-                                                .into()
+                                                pub_append_partial(key, p).into_string().into()
                                             } else {
-                                                html! {
-                                                    hx-partial id={"pub-card-"(key)} hx-swap="delete" {}
-                                                }
-                                                .into_string()
-                                                .into()
+                                                pub_card_delete_partial(key).into_string().into()
                                             }
                                         } else {
                                             continue;

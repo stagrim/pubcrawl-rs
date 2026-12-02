@@ -9,12 +9,11 @@ use axum::{
     },
 };
 use futures::Stream;
-use maud::html;
 use serde::Deserialize;
 use tokio::sync::broadcast::Receiver;
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
-use crate::{AppState, r#pub::PubBroadcast};
+use crate::{AppState, r#pub::PubBroadcast, routes::pubs::pubs_list_partial};
 
 #[derive(Deserialize, Default)]
 pub struct VersionQuery {
@@ -37,14 +36,9 @@ pub async fn pub_updates(
     let (initial_event, start_version) = {
         let cache = pubs.read().await;
         if client_version != Some(cache.version) {
-            let evt = Event::default().id(cache.version.to_string()).data(
-                html! {
-                    hx-partial id="pubs" {
-                        (maud::PreEscaped(cache.rendered_pubs.as_ref()))
-                    }
-                }
-                .into_string(),
-            );
+            let evt = Event::default()
+                .id(cache.version.to_string())
+                .data(pubs_list_partial(cache.rendered_pubs.as_ref()).into_string());
             (Some(Ok(evt)), cache.version)
         } else {
             (None, cache.version)

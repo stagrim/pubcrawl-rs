@@ -18,7 +18,7 @@ use crate::{
     r#pub::{Pub, PubChange, Queue},
     routes::{
         count::{CHECK_BANNED_LUA, RECORD_FAIL_LUA, client_ip},
-        utils::{base_templates, theme_extractor::ExplicitTheme},
+        utils::{base_templates, ids, theme_extractor::ExplicitTheme},
     },
 };
 
@@ -67,7 +67,7 @@ pub async fn admin(
     base_templates::base(
         theme,
         html! {
-            div id="admin-container" {
+            div id=(ids::ADMIN_CONTAINER) {
                 (content)
             }
         },
@@ -82,7 +82,7 @@ fn login_markup(error: Option<&str>) -> Markup {
                 @if let Some(err) = error {
                     div class="alert alert-error" { (err) }
                 }
-                form class="flex flex-col gap-2" hx-post="/admin/login" hx-target="#admin-container" {
+                form class="flex flex-col gap-2" hx-post="/admin/login" hx-target=(ids::ADMIN_CONTAINER_TARGET) {
                     label class="input w-full" {
                         span class="label" { "Password:" }
                         input class="grow" type="password" name="password" required autofocus;
@@ -153,15 +153,15 @@ fn admin_content_markup(pubs: &HashMap<Uuid, Pub>) -> Markup {
             div class="flex flex-row justify-between items-center mb-2" {
                 p { """
                 This is where pubs are created. Only pubs marked as Active are shown on the front-facing main page.
-                """ }
-                button class="btn btn-sm btn-error" hx-post="/admin/logout" hx-target="#admin-container" {
+            """ }
+                button class="btn btn-sm btn-error" hx-post="/admin/logout" hx-target=(ids::ADMIN_CONTAINER_TARGET) {
                     "Logout"
                 }
             }
             div class="card bg-base-300 w-full" {
                 div class="card-body" {
                     h2 class="card-title" {"Create pub"}
-                    form class="flex flex-col gap-1" hx-post="/pub/create" hx-target="#admin-pubs" hx-swap="beforeend" {
+                    form class="flex flex-col gap-1" hx-post="/pub/create" hx-target=(ids::ADMIN_PUBS_LIST_TARGET) hx-swap="append" {
                         label class="input w-full validator" {
                             span class="label" {"Name:"}
                             // TODO: Update this with the same regex as on the server
@@ -184,7 +184,7 @@ fn admin_content_markup(pubs: &HashMap<Uuid, Pub>) -> Markup {
                 }
             }
 
-            div id="admin-pubs" class="mt-4 flex flex-col gap-2" {
+            div id=(ids::ADMIN_PUBS_LIST) class="mt-4 flex flex-col gap-2" {
                 @for (key, p) in pubs.iter() {
                     (pub_markup(key, p))
                 }
@@ -195,7 +195,7 @@ fn admin_content_markup(pubs: &HashMap<Uuid, Pub>) -> Markup {
 
 fn pub_markup(key: &Uuid, p: &Pub) -> Markup {
     html! {
-        div class="card card-sm bg-base-300 border-l-6" style={"border-color: "(p.color)} id={"pub-admin-"(key)} {
+        div class="card card-sm bg-base-300 border-l-6" style={"border-color: "(p.color)} id=(ids::pub_admin_card(key)) {
             div class="card-body flex-col md:flex-row md:items-center gap-3 md:gap-2" {
                 form class="flex flex-1 flex-col gap-3 md:flex-row md:gap-2" hx-post="/pub/update" {
                     div class="flex md:flex-col w-full gap-3" {
@@ -266,6 +266,14 @@ fn pub_markup(key: &Uuid, p: &Pub) -> Markup {
                     }
                 }
             }
+        }
+    }
+}
+
+fn pub_admin_card_partial(key: &Uuid, p: &Pub) -> Markup {
+    html! {
+        hx-partial id=(ids::pub_admin_card(key)) hx-swap="outerHTML" {
+            (pub_markup(key, p))
         }
     }
 }
@@ -396,11 +404,7 @@ pub async fn update_pub(
         .await
         .unwrap();
 
-    html! {
-        hx-partial id={"pub-admin-"(key)} hx-swap="outerHTML" {
-            (pub_markup(&key, &updated_pub))
-        }
-    }
+    pub_admin_card_partial(&key, &updated_pub)
 }
 
 #[derive(Deserialize)]

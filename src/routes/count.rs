@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{
     AppState,
     r#pub::{Pub, PubChange, Queue},
-    routes::utils::{base_templates, theme_extractor::ExplicitTheme},
+    routes::utils::{base_templates, ids, theme_extractor::ExplicitTheme},
 };
 
 pub const COUNT_COOKIE_NAME: &str = "count_auth";
@@ -73,7 +73,7 @@ pub async fn count(
     base_templates::base(
         theme,
         html! {
-            div id="count-card" {
+            div id=(ids::COUNT_CONTAINER) {
                 (content)
             }
         },
@@ -88,7 +88,7 @@ fn login_markup(error: Option<&str>) -> Markup {
                 @if let Some(err) = error {
                     div class="alert alert-error" { (err) }
                 }
-                form class="flex flex-col gap-2" hx-post="/count/login" hx-target="#count-card" {
+                form class="flex flex-col gap-2" hx-post="/count/login" hx-target=(ids::COUNT_CONTAINER_TARGET) {
                     label class="input w-full" {
                         span class="label" { "Count Key:" }
                         input class="grow" type="password" name="count_key" required autofocus;
@@ -195,9 +195,9 @@ fn count_card_markup(key: &Uuid, p: &Pub, version: u64) -> Markup {
             div class="card-body" {
                 div class="flex flex-row justify-between items-center" {
                     h1 class="card-title" {
-                        span id="count-title" class="text-xl font-bold" {(p.name)}
+                        span id=(ids::COUNT_TITLE) class="text-xl font-bold" {(p.name)}
                     }
-                    button class="btn btn-sm btn-error" hx-post="/count/logout" hx-target="#count-card" {
+                    button class="btn btn-sm btn-error" hx-post="/count/logout" hx-target=(ids::COUNT_CONTAINER_TARGET) {
                         "Logout"
                     }
                 }
@@ -222,9 +222,9 @@ fn count_card_markup(key: &Uuid, p: &Pub, version: u64) -> Markup {
                             div class="stat text-center" {
                                 span class="stat-title sm:text-xl" {"Occupancy"}
                                 span class="stat-value text-5xl font-bold sm:text-8xl " {
-                                    span id="count-value" { (p.count) }
+                                    span id=(ids::COUNT_VALUE) { (p.count) }
                                     " / "
-                                    span id="count-capacity" { (p.capacity) }
+                                    span id=(ids::COUNT_CAPACITY) { (p.capacity) }
                                 }
                             }
                         }
@@ -233,7 +233,7 @@ fn count_card_markup(key: &Uuid, p: &Pub, version: u64) -> Markup {
                     div class="join join-vertical" {
                         span class="text-md m-2 font-bold" {"Queue Status"}
                         form hx-trigger="change" hx-post="/pub/set_queue" hx-swap="none" {
-                            div class="tabs tabs-box" id="count-queue" {
+                            div class="tabs tabs-box" id=(ids::COUNT_QUEUE) {
                                 (queue_markup(key, &p.queue))
                             }
                         }
@@ -254,6 +254,27 @@ pub fn queue_markup(_key: &Uuid, queue: &Queue) -> Markup {
             };
             input class="tab transition-colors" style={"--tab-bg:var("(bg_color)");"} type="radio" name="queue" value=(q) aria-label=(q) checked[&q == queue];
         }
+    }
+}
+
+pub fn count_snapshot_partial(key: &Uuid, p: &Pub) -> Markup {
+    html! {
+        hx-partial id=(ids::COUNT_TITLE) hx-swap="textContent" { (&p.name) }
+        hx-partial id=(ids::COUNT_VALUE) hx-swap="textContent" { (p.count) }
+        hx-partial id=(ids::COUNT_CAPACITY) hx-swap="textContent" { (p.capacity) }
+        hx-partial id=(ids::COUNT_QUEUE) { (queue_markup(key, &p.queue)) }
+    }
+}
+
+pub fn count_value_partial(count: usize) -> Markup {
+    html! {
+        hx-partial id=(ids::COUNT_VALUE) hx-swap="textContent" { (count) }
+    }
+}
+
+pub fn count_queue_partial(key: &Uuid, queue: &Queue) -> Markup {
+    html! {
+        hx-partial id=(ids::COUNT_QUEUE) { (queue_markup(key, queue)) }
     }
 }
 
