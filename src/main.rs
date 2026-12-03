@@ -1,4 +1,4 @@
-use std::{env, sync::Arc};
+use std::{env, sync::Arc, time::Duration};
 
 #[cfg(not(debug_assertions))]
 use axum::http::{HeaderValue, header};
@@ -16,10 +16,7 @@ use redis::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{
-        RwLock,
-        broadcast::{self, Sender},
-    },
+    sync::{broadcast, watch},
 };
 use tower_cookies::CookieManagerLayer;
 use tower_http::services::ServeDir;
@@ -29,7 +26,11 @@ use tower_http::{compression::CompressionLayer, set_header::SetResponseHeaderLay
 use tower_livereload::LiveReloadLayer;
 use uuid::Uuid;
 
-use crate::r#pub::{PubBroadcast, PubsCache};
+use crate::{
+    db::FlushConfig,
+    r#pub::{CountBroadcast, PubsBroadcast, PubsCache, SyncStatus},
+    routes::health::ReadyConfig,
+};
 
 mod db;
 mod r#pub;
@@ -43,17 +44,73 @@ fn not_htmx_predicate<T>(req: &axum::extract::Request<T>) -> bool {
 #[derive(Clone)]
 struct AppState {
     con: ConnectionManager,
-    pubs: Arc<RwLock<PubsCache>>,
-    tx: Sender<PubBroadcast>,
+    pubs: watch::Receiver<Arc<PubsCache>>,
+    pubs_sse_tx: broadcast::Sender<PubsBroadcast>,
+    count_sse_tx: broadcast::Sender<CountBroadcast>,
+    sync_status: watch::Receiver<SyncStatus>,
+    ready_config: ReadyConfig,
+    shutdown_rx: watch::Receiver<bool>,
     admin_key: Uuid,
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+
+    println!("Shutdown signal received, closing SSE streams and draining connections...");
+    let _ = shutdown_tx.send(true);
 }
 
 #[tokio::main]
 async fn main() {
     let _ = dotenv();
 
-    let port = env::var("PORT").unwrap_or("3000".into());
-    let host = env::var("HOST").unwrap_or("127.0.0.1".into());
+    let port = env::var("PORT").unwrap_or_else(|_| "3000".into());
+    let host = env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let redis_url =
+        env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6388/?protocol=resp3".into());
+
+    let pubs_flush_ms = env_u64("PUBS_FLUSH_INTERVAL_MS", 1_000).max(50);
+    let count_flush_ms = env_u64("COUNT_FLUSH_INTERVAL_MS", 200).max(50);
+    let flush_config = FlushConfig {
+        pubs_interval: Duration::from_millis(pubs_flush_ms),
+        count_interval: Duration::from_millis(count_flush_ms),
+    };
+
+    let ready_config = ReadyConfig {
+        max_version_lag: env_u64("READY_MAX_VERSION_LAG", 500),
+        max_stall: Duration::from_millis(env_u64("READY_MAX_STALL_MS", 2_000)),
+        max_poll_age: Duration::from_millis(env_u64("READY_MAX_POLL_AGE_MS", 5_000)),
+        max_flush_delay: flush_config.pubs_interval.saturating_mul(3) + Duration::from_secs(1),
+    };
+
     let admin_key = env::var("ADMIN_PASSWORD")
         .or_else(|_| env::var("ADMIN_KEY"))
         .map(|s| {
@@ -70,27 +127,55 @@ async fn main() {
             panic!("ADMIN_PASSWORD environment variable must be set to a valid UUID");
         });
 
-    println!("Connecting to db on redis://127.0.0.1:6388/?protocol=resp3");
-    let redis_client = Client::open("redis://127.0.0.1:6388/?protocol=resp3").unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(shutdown_signal(shutdown_tx));
 
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    println!("Connecting to Redis ({redis_url})");
+    let redis_client = Client::open(redis_url).expect("Invalid REDIS_URL");
+
     let config = ConnectionManagerConfig::new()
-        .set_push_sender(tx)
         .set_max_delay(2_000)
-        // .set_response_timeout(Duration::from_secs(5))
-        .set_automatic_resubscription();
-    let con = ConnectionManager::new_with_config(redis_client, config)
-        .await
-        .unwrap();
-    let pubs = Arc::new(RwLock::new(PubsCache::default()));
-    let (tx, _) = broadcast::channel(64);
+        .set_connection_timeout(Duration::from_secs(3))
+        .set_response_timeout(Duration::from_secs(3));
 
-    db::start_background_thread(con.clone(), rx, pubs.clone(), tx.clone()).await;
+    let con = loop {
+        match ConnectionManager::new_with_config(redis_client.clone(), config.clone()).await {
+            Ok(con) => break con,
+            Err(e) => {
+                eprintln!("Initial Redis connection failed: {e}; retrying in 1s...");
+                let mut rx = shutdown_rx.clone();
+                tokio::select! {
+                    biased;
+                    _ = rx.wait_for(|v| *v) => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+        }
+    };
+
+    let (pubs_watch_tx, pubs_watch_rx) = watch::channel(Arc::new(PubsCache::default()));
+    let (sync_status_tx, sync_status_rx) = watch::channel(SyncStatus::default());
+    let (pubs_sse_tx, _) = broadcast::channel(128);
+    let (count_sse_tx, _) = broadcast::channel(256);
+
+    db::start_background_sync(
+        redis_client,
+        pubs_watch_tx,
+        pubs_sse_tx.clone(),
+        count_sse_tx.clone(),
+        sync_status_tx,
+        flush_config,
+        shutdown_rx.clone(),
+    );
 
     let state = AppState {
         con,
-        pubs,
-        tx,
+        pubs: pubs_watch_rx,
+        pubs_sse_tx,
+        count_sse_tx,
+        sync_status: sync_status_rx,
+        ready_config,
+        shutdown_rx: shutdown_rx.clone(),
         admin_key,
     };
 
@@ -118,6 +203,8 @@ async fn main() {
     // TODO: Create a etag system for html routes?
     let app = Router::new()
         .merge(html_routes)
+        .route("/healthz", get(routes::health::healthz))
+        .route("/readyz", get(routes::health::readyz))
         .route("/admin/login", post(routes::admin::login))
         .route("/admin/logout", post(routes::admin::logout))
         .route("/count/login", post(routes::count::login))
@@ -204,10 +291,14 @@ async fn main() {
     };
 
     println!("listening on {}", listener.local_addr().unwrap());
+    let mut server_shutdown_rx = shutdown_rx;
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        let _ = server_shutdown_rx.wait_for(|v| *v).await;
+    })
     .await
     .unwrap();
 }

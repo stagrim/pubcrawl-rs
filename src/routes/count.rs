@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::LazyLock};
 
 use axum::{
     Form,
@@ -13,8 +13,8 @@ use tower_cookies::{Cookie, Cookies, cookie::SameSite};
 use uuid::Uuid;
 
 use crate::{
-    AppState,
-    r#pub::{Pub, PubChange, Queue},
+    AppState, db,
+    r#pub::{Pub, Queue},
     routes::utils::{base_templates, ids, theme_extractor::ExplicitTheme},
 };
 
@@ -22,12 +22,12 @@ pub const COUNT_COOKIE_NAME: &str = "count_auth";
 
 pub struct AuthenticatedPub(pub Uuid);
 
-async fn verify_cookie(cookies: &Cookies, state: &AppState) -> Option<Uuid> {
+fn verify_cookie(cookies: &Cookies, state: &AppState) -> Option<Uuid> {
     let cookie = cookies.get(COUNT_COOKIE_NAME)?;
     let (uuid_str, count_key) = cookie.value().split_once(':')?;
     let key = Uuid::parse_str(uuid_str).ok()?;
 
-    let cache = state.pubs.read().await;
+    let cache = state.pubs.borrow();
     let p = cache.map.get(&key)?;
     if p.count_key == count_key {
         Some(key)
@@ -48,7 +48,6 @@ impl FromRequestParts<AppState> for AuthenticatedPub {
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to get cookies"))?;
 
         verify_cookie(&cookies, state)
-            .await
             .map(AuthenticatedPub)
             .ok_or((StatusCode::UNAUTHORIZED, "Unauthorized"))
     }
@@ -59,13 +58,13 @@ pub async fn count(
     cookies: Cookies,
     ExplicitTheme(theme): ExplicitTheme,
 ) -> impl IntoResponse {
-    let authed_key = verify_cookie(&cookies, &state).await;
-    let cache = state.pubs.read().await;
+    let authed_key = verify_cookie(&cookies, &state);
+    let cache = state.pubs.borrow().clone();
 
     let content = if let Some(key) = authed_key
         && let Some(p) = cache.map.get(&key)
     {
-        count_card_markup(&key, p, cache.version)
+        count_card_markup(&key, p, cache.count_version)
     } else {
         login_markup(None)
     };
@@ -105,18 +104,26 @@ pub struct LoginRequest {
     count_key: String,
 }
 
-pub(crate) const CHECK_BANNED_LUA: &str = r#"
+pub(crate) static CHECK_BANNED_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
 local attempts = tonumber(redis.call("GET", KEYS[1]) or "0")
 return attempts
-"#;
+"#,
+    )
+});
 
-pub(crate) const RECORD_FAIL_LUA: &str = r#"
+pub(crate) static RECORD_FAIL_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
 local attempts = redis.call("INCR", KEYS[1])
 if attempts == 1 then
     redis.call("EXPIRE", KEYS[1], 300)
 end
 return attempts
-"#;
+"#,
+    )
+});
 
 pub(crate) fn client_ip(headers: &HeaderMap, ConnectInfo(addr): ConnectInfo<SocketAddr>) -> String {
     headers
@@ -143,7 +150,7 @@ pub async fn login(
     let ip = client_ip(&headers, addr);
     let ban_key = format!("login_attempts:{ip}");
 
-    let attempts: usize = redis::Script::new(CHECK_BANNED_LUA)
+    let attempts: usize = CHECK_BANNED_SCRIPT
         .key(&ban_key)
         .invoke_async(&mut state.con)
         .await
@@ -154,12 +161,12 @@ pub async fn login(
     }
 
     let found = {
-        let cache = state.pubs.read().await;
+        let cache = state.pubs.borrow();
         cache
             .map
             .iter()
             .find(|(_, p)| p.count_key == count_key)
-            .map(|(k, p)| (*k, p.clone(), cache.version))
+            .map(|(k, p)| (*k, p.clone(), cache.count_version))
     };
 
     if let Some((key, p, version)) = found {
@@ -171,7 +178,7 @@ pub async fn login(
 
         count_card_markup(&key, &p, version)
     } else {
-        let _: usize = redis::Script::new(RECORD_FAIL_LUA)
+        let _: usize = RECORD_FAIL_SCRIPT
             .key(&ban_key)
             .invoke_async(&mut state.con)
             .await
@@ -278,43 +285,31 @@ pub fn count_queue_partial(key: &Uuid, queue: &Queue) -> Markup {
     }
 }
 
+pub fn count_value_and_queue_partial(key: &Uuid, count: usize, queue: &Queue) -> Markup {
+    html! {
+        hx-partial id=(ids::COUNT_VALUE) hx-swap="textContent" { (count) }
+        hx-partial id=(ids::COUNT_QUEUE) { (queue_markup(key, queue)) }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct IncreaseRequest {
     delta: Option<isize>,
 }
 
-const UPDATE_PUB: &str = r#"
-local delta = tonumber(ARGV[1])
-if not delta or delta ~= math.floor(delta) then
-  return redis.error_reply("delta must be an integer")
-end
-
-local current = tonumber(redis.call("HGET", KEYS[1], "count") or "0")
-
--- A negative delta would take the count below zero: leave the hash unchanged.
-if delta < 0 and current + delta < 0 then
-  return current
-end
-
-local new_count = redis.call("HINCRBY", KEYS[1], "count", ARGV[1])
-local v = redis.call("INCR", "pub_version")
-redis.call("PUBLISH", "pub_updates", cjson.encode({version = v, change = {Count = {ARGV[2], new_count}}}))
-return new_count
-"#;
-
 pub async fn increase(
     AuthenticatedPub(key): AuthenticatedPub,
     State(AppState { mut con, .. }): State<AppState>,
     Form(IncreaseRequest { delta }): Form<IncreaseRequest>,
-) -> impl IntoResponse {
+) -> Result<StatusCode, StatusCode> {
     let delta = delta.unwrap_or(1);
-    let _: usize = redis::Script::new(UPDATE_PUB)
-        .key(&format!("pub:{key}"))
-        .arg(delta)
-        .arg(key.to_string())
-        .invoke_async(&mut con)
+    db::increase_count_in_redis(&mut con, key, delta)
         .await
-        .unwrap();
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| {
+            eprintln!("Failed to increase pub {key} count: {e}");
+            StatusCode::SERVICE_UNAVAILABLE
+        })
 }
 
 #[derive(Deserialize)]
@@ -326,18 +321,12 @@ pub async fn set_queue(
     AuthenticatedPub(key): AuthenticatedPub,
     State(AppState { mut con, .. }): State<AppState>,
     Form(QueueRequest { queue }): Form<QueueRequest>,
-) -> impl IntoResponse {
-    let payload = serde_json::to_string(&PubChange::Queue(key, queue.clone())).unwrap();
-    let _: () = redis::pipe()
-        .atomic()
-        .hset(&format!("pub:{key}"), "queue", &queue)
-        .ignore()
-        .cmd("EVAL")
-        .arg(crate::db::PUBLISH_EVENT_LUA)
-        .arg(0)
-        .arg(payload)
-        .ignore()
-        .exec_async(&mut con)
+) -> Result<StatusCode, StatusCode> {
+    db::set_queue_in_redis(&mut con, key, &queue)
         .await
-        .unwrap();
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| {
+            eprintln!("Failed to set pub {key} queue: {e}");
+            StatusCode::SERVICE_UNAVAILABLE
+        })
 }

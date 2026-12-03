@@ -14,10 +14,9 @@ pub async fn pubs(
     State(state): State<AppState>,
     ExplicitTheme(theme): ExplicitTheme,
 ) -> impl IntoResponse {
-    let (version, rendered_pubs) = {
-        let cache = state.pubs.read().await;
-        (cache.version, cache.rendered_pubs.clone())
-    };
+    let cache = state.pubs.borrow().clone();
+    let version = cache.pubs_version;
+    let rendered_pubs = &cache.rendered_pubs;
 
     base_templates::base(
         theme,
@@ -44,7 +43,7 @@ pub fn pubs_markup(pubs: Iter<Uuid, Pub>) -> Markup {
 }
 
 pub fn pub_order_weight(p: &Pub) -> isize {
-    (p.count as f32 / p.capacity as f32 * 1000_000.0) as isize
+    (p.count as f32 / p.capacity as f32 * 1_000_000.0) as isize
 }
 
 pub fn pub_markup(key: &Uuid, p: &Pub, weight: isize) -> Markup {

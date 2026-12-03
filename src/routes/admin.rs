@@ -7,17 +7,16 @@ use axum::{
     response::IntoResponse,
 };
 use maud::{Markup, html};
-use redis_derive::ToRedisArgs;
 use serde::Deserialize;
 use strum::IntoEnumIterator;
 use tower_cookies::{Cookie, Cookies, cookie::SameSite};
 use uuid::Uuid;
 
 use crate::{
-    AppState,
-    r#pub::{Pub, PubChange, Queue},
+    AppState, db,
+    r#pub::{Pub, Queue},
     routes::{
-        count::{CHECK_BANNED_LUA, RECORD_FAIL_LUA, client_ip},
+        count::{CHECK_BANNED_SCRIPT, RECORD_FAIL_SCRIPT, client_ip},
         utils::{base_templates, ids, theme_extractor::ExplicitTheme},
     },
 };
@@ -58,7 +57,7 @@ pub async fn admin(
     ExplicitTheme(theme): ExplicitTheme,
 ) -> impl IntoResponse {
     let content = if verify_admin_cookie(&cookies, &state) {
-        let cache = state.pubs.read().await;
+        let cache = state.pubs.borrow().clone();
         admin_content_markup(&cache.map)
     } else {
         login_markup(None)
@@ -109,7 +108,7 @@ pub async fn login(
     let ip = client_ip(&headers, addr);
     let ban_key = format!("login_attempts:{ip}");
 
-    let attempts: usize = redis::Script::new(CHECK_BANNED_LUA)
+    let attempts: usize = CHECK_BANNED_SCRIPT
         .key(&ban_key)
         .invoke_async(&mut state.con)
         .await
@@ -126,10 +125,10 @@ pub async fn login(
         cookie.set_same_site(SameSite::Lax);
         cookies.add(cookie);
 
-        let cache = state.pubs.read().await;
+        let cache = state.pubs.borrow().clone();
         admin_content_markup(&cache.map)
     } else {
-        let _: usize = redis::Script::new(RECORD_FAIL_LUA)
+        let _: usize = RECORD_FAIL_SCRIPT
             .key(&ban_key)
             .invoke_async(&mut state.con)
             .await
@@ -153,7 +152,7 @@ fn admin_content_markup(pubs: &HashMap<Uuid, Pub>) -> Markup {
             div class="flex flex-row justify-between items-center mb-2" {
                 p { """
                 This is where pubs are created. Only pubs marked as Active are shown on the front-facing main page.
-            """ }
+                """ }
                 button class="btn btn-sm btn-error" hx-post="/admin/logout" hx-target=(ids::ADMIN_CONTAINER_TARGET) {
                     "Logout"
                 }
@@ -297,7 +296,7 @@ pub async fn create_pub(
         color,
         count_key,
     }): Form<CreatePub>,
-) -> impl IntoResponse {
+) -> Result<Markup, StatusCode> {
     // TODO: Add some regex check here for invalid characters, like ' :"' '
     let key = Uuid::new_v4();
     let new_pub = Pub {
@@ -309,23 +308,14 @@ pub async fn create_pub(
         active: true,
         count_key,
     };
-    let payload = serde_json::to_string(&PubChange::NewPub(key, new_pub.clone())).unwrap();
-    let _: () = redis::pipe()
-        .atomic()
-        .cmd("HSET")
-        .arg(format!("pub:{key}"))
-        .arg(&new_pub)
-        .ignore()
-        .cmd("EVAL")
-        .arg(crate::db::PUBLISH_EVENT_LUA)
-        .arg(0)
-        .arg(payload)
-        .ignore()
-        .exec_async(&mut con)
+    db::create_pub_in_redis(&mut con, key, &new_pub)
         .await
-        .unwrap();
+        .map_err(|e| {
+            eprintln!("Failed to create pub {key}: {e}");
+            StatusCode::SERVICE_UNAVAILABLE
+        })?;
 
-    pub_markup(&key, &new_pub)
+    Ok(pub_markup(&key, &new_pub))
 }
 
 #[derive(Deserialize)]
@@ -339,20 +329,10 @@ pub struct UpdatePubForm {
     count_key: String,
 }
 
-#[derive(ToRedisArgs)]
-struct UpdatePub {
-    name: String,
-    capacity: usize,
-    color: String,
-    queue: Queue,
-    count: usize,
-    count_key: String,
-}
-
 //TODO: make the form not update volatile fields like count and queue, and allow partial updates
 pub async fn update_pub(
     _: AuthenticatedAdmin,
-    State(AppState { mut con, pubs, .. }): State<AppState>,
+    State(AppState { mut con, .. }): State<AppState>,
     Form(UpdatePubForm {
         key,
         name,
@@ -362,49 +342,36 @@ pub async fn update_pub(
         count,
         count_key,
     }): Form<UpdatePubForm>,
-) -> impl IntoResponse {
-    let active = pubs
-        .read()
-        .await
-        .map
-        .get(&key)
-        .map(|p| p.active)
-        .unwrap_or(true);
-    let new_pub = UpdatePub {
+) -> Result<Markup, StatusCode> {
+    let active = db::update_pub_in_redis(
+        &mut con,
+        key,
+        &db::PubUpdateFields {
+            name: &name,
+            color: &color,
+            count,
+            capacity,
+            queue: &queue,
+            count_key: &count_key,
+        },
+    )
+    .await
+    .map_err(|e| {
+        eprintln!("Failed to update pub {key}: {e}");
+        StatusCode::SERVICE_UNAVAILABLE
+    })?;
+
+    let updated_pub = Pub {
         name,
         color,
         count,
         capacity,
         queue,
+        active,
         count_key,
     };
-    let updated_pub = Pub {
-        name: new_pub.name.clone(),
-        color: new_pub.color.clone(),
-        count,
-        capacity,
-        queue: new_pub.queue.clone(),
-        active,
-        count_key: new_pub.count_key.clone(),
-    };
-    let payload =
-        serde_json::to_string(&PubChange::UpdateEntirePub(key, updated_pub.clone())).unwrap();
-    let _: () = redis::pipe()
-        .atomic()
-        .cmd("HSET")
-        .arg(format!("pub:{key}"))
-        .arg(&new_pub)
-        .ignore()
-        .cmd("EVAL")
-        .arg(crate::db::PUBLISH_EVENT_LUA)
-        .arg(0)
-        .arg(payload)
-        .ignore()
-        .exec_async(&mut con)
-        .await
-        .unwrap();
 
-    pub_admin_card_partial(&key, &updated_pub)
+    Ok(pub_admin_card_partial(&key, &updated_pub))
 }
 
 #[derive(Deserialize)]
@@ -418,18 +385,12 @@ pub async fn toggle_active(
     _: AuthenticatedAdmin,
     State(AppState { mut con, .. }): State<AppState>,
     Form(ToggleActive { key, active }): Form<ToggleActive>,
-) -> impl IntoResponse {
-    let payload = serde_json::to_string(&PubChange::Active(key, active)).unwrap();
-    let _: () = redis::pipe()
-        .atomic()
-        .hset(format!("pub:{key}"), "active", active)
-        .ignore()
-        .cmd("EVAL")
-        .arg(crate::db::PUBLISH_EVENT_LUA)
-        .arg(0)
-        .arg(payload)
-        .ignore()
-        .exec_async(&mut con)
+) -> Result<StatusCode, StatusCode> {
+    db::toggle_active_in_redis(&mut con, key, active)
         .await
-        .unwrap();
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| {
+            eprintln!("Failed to toggle active for pub {key}: {e}");
+            StatusCode::SERVICE_UNAVAILABLE
+        })
 }
