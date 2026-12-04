@@ -28,3 +28,117 @@
 .text-black .rs-progress-bar {
     background-color: var(--color-black);
 }
+
+/* Counter cooldown ring & connection signifiers */
+.count-cooldown-slot {
+    transition:
+        opacity 150ms ease,
+        visibility 150ms ease;
+}
+
+.count-cooldown-slot[data-state="idle"] {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+}
+
+.count-cooldown-slot[data-state="positive"] {
+    --ring-color: var(--color-success);
+}
+
+.count-cooldown-slot[data-state="negative"],
+.count-cooldown-slot[data-state="error"] {
+    --ring-color: var(--color-error);
+}
+
+.count-cooldown-slot[data-state="sending"] {
+    --ring-color: var(--color-primary);
+}
+
+.cooldown-ring-track {
+    fill: none;
+    stroke: color-mix(in oklab, currentColor 18%, transparent);
+    stroke-width: 5;
+}
+
+.cooldown-ring {
+    fill: none;
+    stroke: var(--ring-color);
+    stroke-width: 5;
+    stroke-linecap: round;
+    stroke-dasharray: 150.8;
+    stroke-dashoffset: 150.8;
+    transform-origin: center;
+}
+
+.count-cooldown-slot[data-state="sending"] .cooldown-ring {
+    stroke-dashoffset: 45;
+    animation: count-ring-spin 0.8s linear infinite;
+}
+
+.count-cooldown-slot[data-state="error"] .cooldown-ring {
+    stroke-dashoffset: 0;
+}
+
+.count-delta-label {
+    color: var(--ring-color);
+}
+
+.count-btn-pressed {
+    transform: scale(0.97);
+    filter: brightness(1.18);
+}
+
+.count-conn-dot {
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 9999px;
+    background-color: currentColor;
+    display: inline-block;
+}
+
+.count-conn-badge {
+    background-color: color-mix(in oklab, var(--conn-color) 18%, transparent);
+    color: var(--conn-color);
+    border-color: color-mix(in oklab, var(--conn-color) 45%, transparent);
+}
+
+#count-card[data-conn="live"] {
+    --conn-color: var(--color-success);
+}
+
+#count-card[data-conn="reconnecting"] {
+    --conn-color: var(--color-warning);
+}
+
+#count-card[data-conn="reconnecting"] .count-conn-dot {
+    animation: count-pulse 1s ease-in-out infinite;
+}
+
+#count-card[data-conn="offline"] {
+    --conn-color: var(--color-error);
+}
+
+#count-card[data-conn="offline"] .count-stats-box {
+    outline: 2px solid var(--color-error);
+    opacity: 0.72;
+}
+
+@keyframes count-ring-spin {
+    from {
+        transform: rotate(0deg);
+    }
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+@keyframes count-pulse {
+    0%,
+    100% {
+        opacity: 1;
+    }
+    50% {
+        opacity: 0.3;
+    }
+}

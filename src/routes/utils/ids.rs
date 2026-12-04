@@ -7,7 +7,15 @@ pub const PUBS_LIST: &str = "pubs-list";
 
 pub const COUNT_CONTAINER: &str = "count-container";
 pub const COUNT_CONTAINER_TARGET: &str = "#count-container";
+pub const COUNT_CARD: &str = "count-card";
 pub const COUNT_TITLE: &str = "count-title";
+pub const COUNT_CONN_TEXT: &str = "count-conn-text";
+pub const COUNT_ALERT: &str = "count-alert";
+pub const COUNT_ALERT_MSG: &str = "count-alert-msg";
+pub const COUNT_RETRY_BTN: &str = "count-retry-btn";
+pub const COUNT_COOLDOWN: &str = "count-cooldown";
+pub const COUNT_RING: &str = "count-ring";
+pub const COUNT_DELTA: &str = "count-delta";
 pub const COUNT_VALUE: &str = "count-value";
 pub const COUNT_CAPACITY: &str = "count-capacity";
 pub const COUNT_QUEUE: &str = "count-queue";

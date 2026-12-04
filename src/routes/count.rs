@@ -3,7 +3,7 @@ use std::{net::SocketAddr, sync::LazyLock};
 use axum::{
     Form,
     extract::{ConnectInfo, FromRequestParts, State},
-    http::{HeaderMap, StatusCode, request::Parts},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, request::Parts},
     response::IntoResponse,
 };
 use maud::{Markup, html};
@@ -75,6 +75,7 @@ pub async fn count(
             div id=(ids::COUNT_CONTAINER) {
                 (content)
             }
+            script src="/static/js/count.js?v=1" defer {}
         },
     )
 }
@@ -198,47 +199,80 @@ pub async fn logout(cookies: Cookies) -> impl IntoResponse {
 
 fn count_card_markup(key: &Uuid, p: &Pub, version: u64) -> Markup {
     html! {
-        div class="card bg-base-300 border-t-6 sm:h-128" style={"border-color:"(p.color)";"} hx-sse:connect={"/count/updates?v="(version)} {
-            div class="card-body" {
-                div class="flex flex-row justify-between items-center" {
-                    h1 class="card-title" {
-                        span id=(ids::COUNT_TITLE) class="text-xl font-bold" {(p.name)}
+        div
+            id=(ids::COUNT_CARD)
+            data-version=(version)
+            data-conn="live"
+            class="card bg-base-300 border-t-6"
+            style={"border-color:"(p.color)";"}
+            hx-sse:connect={"/count/updates?v="(version)}
+        {
+            div class="card-body gap-4" {
+                div class="flex flex-row justify-between items-center gap-2" {
+                    div class="flex flex-row items-center gap-2 flex-wrap" {
+                        h1 class="card-title" {
+                            span id=(ids::COUNT_TITLE) class="text-xl font-bold" { (p.name) }
+                        }
+                        span class="badge badge-sm count-conn-badge gap-1.5 font-semibold" {
+                            span class="count-conn-dot" {}
+                            span id=(ids::COUNT_CONN_TEXT) { "Live" }
+                        }
                     }
                     button class="btn btn-sm btn-error" hx-post="/count/logout" hx-target=(ids::COUNT_CONTAINER_TARGET) {
                         "Logout"
                     }
                 }
 
-                div class="flex flex-col items-center sm:gap-2" {
-                    form class="flex min-h-80 flex-col gap-4 sm:h-full xl:flex-row" hx-swap:inherited="none" {
-                        div class="join join-vertical sm:h-full" {
-                            button
-                                class="join-item btn btn-xl btn-success h-40 w-60 text-5xl sm:h-1/2 sm:w-128 sm:text-6xl"
-                                hx-post="/pub/increase"
-                                hx-trigger="click, keydown[!repeat && (key=='ArrowUp' || key=='PageUp' || key==' ')] from:body prevent"
-                            {"+"}
-                            button
-                                class="join-item btn btn-xl btn-error h-40 w-60 text-5xl sm:h-1/2 sm:w-128 sm:text-6xl"
-                                hx-post="/pub/increase"
-                                hx-trigger="click, keydown[!repeat && (key=='ArrowDown' || key=='PageDown')] from:body prevent"
-                                name="delta"
-                                value="-1"
-                            {"-"}
-                        }
-                        div class="stats h-full w-full bg-white shadow dark:bg-black" {
-                            div class="stat text-center" {
-                                span class="stat-title sm:text-xl" {"Occupancy"}
-                                span class="stat-value text-5xl font-bold sm:text-8xl " {
-                                    span id=(ids::COUNT_VALUE) { (p.count) }
-                                    " / "
-                                    span id=(ids::COUNT_CAPACITY) { (p.capacity) }
+                div id=(ids::COUNT_ALERT) class="alert alert-error hidden flex-row items-center justify-between gap-2 py-2 text-sm font-semibold" role="alert" {
+                    span id=(ids::COUNT_ALERT_MSG) {}
+                    button id=(ids::COUNT_RETRY_BTN) type="button" class="btn btn-xs btn-neutral hidden" { "Retry" }
+                }
+
+                div class="flex flex-col items-center gap-4" {
+                    div class="flex w-full flex-col gap-4 md:flex-row md:items-stretch" {
+                        div class="count-stats-box stats min-w-0 w-full flex-1 bg-white shadow transition-opacity dark:bg-black" {
+                            div class="stat place-items-center content-center gap-4 text-center" {
+                                span class="stat-title sm:text-xl" { "Occupancy" }
+                                span class="stat-value tabular-nums" {
+                                    span id=(ids::COUNT_VALUE) class="font-extrabold text-5xl sm:text-6xl xl:text-7xl" { (p.count) }
+                                    span class="text-gray-400" {
+                                        " / "
+                                        span id=(ids::COUNT_CAPACITY) { (p.capacity) }
+                                    }
+                                }
+                                div
+                                    id=(ids::COUNT_COOLDOWN)
+                                    data-state="idle"
+                                    class="count-cooldown-slot relative mt-1 flex h-14 w-14 shrink-0 items-center justify-center sm:h-16 sm:w-16"
+                                    aria-live="polite"
+                                    aria-hidden="true"
+                                {
+                                    svg class="h-full w-full -rotate-90" viewBox="0 0 56 56" {
+                                        circle class="cooldown-ring-track" cx="28" cy="28" r="24" {}
+                                        circle id=(ids::COUNT_RING) class="cooldown-ring" cx="28" cy="28" r="24" {}
+                                    }
+                                    span id=(ids::COUNT_DELTA) class="count-delta-label absolute text-base font-extrabold tabular-nums sm:text-lg" {}
                                 }
                             }
                         }
+                        div class="join join-vertical w-full md:w-44 md:shrink-0 lg:w-52 xl:w-64" {
+                            button
+                                type="button"
+                                data-count-delta="1"
+                                aria-label="Increase occupancy"
+                                class="join-item btn btn-xl btn-success h-24 w-full text-5xl transition-transform sm:h-28 sm:text-6xl md:h-auto md:min-h-28 md:flex-1"
+                            { "+" }
+                            button
+                                type="button"
+                                data-count-delta="-1"
+                                aria-label="Decrease occupancy"
+                                class="join-item btn btn-xl btn-error h-24 w-full text-5xl transition-transform sm:h-28 sm:text-6xl md:h-auto md:min-h-28 md:flex-1"
+                            { "-" }
+                        }
                     }
 
-                    div class="join join-vertical" {
-                        span class="text-md m-2 font-bold" {"Queue Status"}
+                    div class="join join-vertical items-center" {
+                        span class="text-md m-2 font-bold" { "Queue Status" }
                         form hx-trigger="change" hx-post="/pub/set_queue" hx-swap="none" {
                             div class="tabs tabs-box" id=(ids::COUNT_QUEUE) {
                                 (queue_markup(key, &p.queue))
@@ -297,19 +331,26 @@ pub struct IncreaseRequest {
     delta: Option<isize>,
 }
 
+const X_PUB_VERSION: HeaderName = HeaderName::from_static("x-pub-version");
+
 pub async fn increase(
     AuthenticatedPub(key): AuthenticatedPub,
     State(AppState { mut con, .. }): State<AppState>,
     Form(IncreaseRequest { delta }): Form<IncreaseRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<(StatusCode, HeaderMap), StatusCode> {
     let delta = delta.unwrap_or(1);
-    db::increase_count_in_redis(&mut con, key, delta)
+    let (_new_count, version) = db::increase_count_in_redis(&mut con, key, delta)
         .await
-        .map(|_| StatusCode::NO_CONTENT)
         .map_err(|e| {
             eprintln!("Failed to increase pub {key} count: {e}");
             StatusCode::SERVICE_UNAVAILABLE
-        })
+        })?;
+
+    let mut headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(&version.to_string()) {
+        headers.insert(X_PUB_VERSION, val);
+    }
+    Ok((StatusCode::NO_CONTENT, headers))
 }
 
 #[derive(Deserialize)]

@@ -63,16 +63,21 @@ end
 
 local current = tonumber(redis.call("HGET", KEYS[1], "count") or "0")
 
--- A negative delta would take the count below zero: leave the hash unchanged.
-if delta < 0 and current + delta < 0 then
-    return current
+-- Clamp negative deltas so occupancy never drops below zero (supports batched deltas).
+if current + delta < 0 then
+    delta = -current
 end
 
-local new_count = redis.call("HINCRBY", KEYS[1], "count", ARGV[1])
+if delta == 0 then
+    local v = tonumber(redis.call("GET", "pub_version") or "0")
+    return { current, v }
+end
+
+local new_count = redis.call("HINCRBY", KEYS[1], "count", delta)
 local v = redis.call("INCR", "pub_version")
 local payload = cjson.encode({ version = v, change = { Count = { ARGV[2], new_count } } })
 redis.call("XADD", "pub_events", "MAXLEN", "~", 10000, "*", "v", tostring(v), "payload", payload)
-return new_count
+return { new_count, v }
 "#,
     )
 });
@@ -207,13 +212,14 @@ return { version, last_stream_id, keys, pubs }
     )
 });
 
-/// Atomically adjusts a pub's count (clamped at 0), increments `pub_version`, and appends
-/// a `Count` event to `pub_events`. Called by `POST /pub/increase`.
+/// Atomically adjusts a pub's count (clamped at 0), increments `pub_version`, appends
+/// a `Count` event to `pub_events`, and returns `(new_count, pub_version)`.
+/// Called by `POST /pub/increase`.
 pub async fn increase_count_in_redis(
     con: &mut ConnectionManager,
     key: Uuid,
     delta: isize,
-) -> RedisResult<usize> {
+) -> RedisResult<(usize, u64)> {
     UPDATE_PUB_COUNT_SCRIPT
         .key(format!("pub:{key}"))
         .arg(delta)
