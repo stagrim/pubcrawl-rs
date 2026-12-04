@@ -53,8 +53,12 @@ pub struct FlushConfig {
     pub count_interval: Duration,
 }
 
+fn lua_script(template: &str) -> redis::Script {
+    redis::Script::new(&template.replace("__MAXLEN__", &STREAM_MAXLEN.to_string()))
+}
+
 static UPDATE_PUB_COUNT_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
-    redis::Script::new(
+    lua_script(
         r#"
 local delta = tonumber(ARGV[1])
 if not delta or delta ~= math.floor(delta) then
@@ -76,26 +80,26 @@ end
 local new_count = redis.call("HINCRBY", KEYS[1], "count", delta)
 local v = redis.call("INCR", "pub_version")
 local payload = cjson.encode({ version = v, change = { Count = { ARGV[2], new_count } } })
-redis.call("XADD", "pub_events", "MAXLEN", "~", 10000, "*", "v", tostring(v), "payload", payload)
+redis.call("XADD", "pub_events", "MAXLEN", "~", __MAXLEN__, "*", "payload", payload)
 return { new_count, v }
 "#,
     )
 });
 
 static SET_QUEUE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
-    redis::Script::new(
+    lua_script(
         r#"
 redis.call("HSET", KEYS[1], "queue", ARGV[1])
 local v = redis.call("INCR", "pub_version")
 local payload = cjson.encode({ version = v, change = { Queue = { ARGV[2], ARGV[1] } } })
-redis.call("XADD", "pub_events", "MAXLEN", "~", 10000, "*", "v", tostring(v), "payload", payload)
+redis.call("XADD", "pub_events", "MAXLEN", "~", __MAXLEN__, "*", "payload", payload)
 return v
 "#,
     )
 });
 
 static CREATE_PUB_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
-    redis::Script::new(
+    lua_script(
         r#"
 local active = (ARGV[7] == "1")
 redis.call("HSET", KEYS[1],
@@ -125,14 +129,14 @@ local payload = cjson.encode({
         }
     }
 })
-redis.call("XADD", "pub_events", "MAXLEN", "~", 10000, "*", "v", tostring(v), "payload", payload)
+redis.call("XADD", "pub_events", "MAXLEN", "~", __MAXLEN__, "*", "payload", payload)
 return v
 "#,
     )
 });
 
 static UPDATE_ENTIRE_PUB_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
-    redis::Script::new(
+    lua_script(
         r#"
 local active_raw = redis.call("HGET", KEYS[1], "active")
 local active = (active_raw == false) or (active_raw == "1") or (active_raw == "true")
@@ -163,20 +167,20 @@ local payload = cjson.encode({
         }
     }
 })
-redis.call("XADD", "pub_events", "MAXLEN", "~", 10000, "*", "v", tostring(v), "payload", payload)
+redis.call("XADD", "pub_events", "MAXLEN", "~", __MAXLEN__, "*", "payload", payload)
 return active and 1 or 0
 "#,
     )
 });
 
 static TOGGLE_ACTIVE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
-    redis::Script::new(
+    lua_script(
         r#"
 local active = (ARGV[1] == "1")
 redis.call("HSET", KEYS[1], "active", ARGV[1])
 local v = redis.call("INCR", "pub_version")
 local payload = cjson.encode({ version = v, change = { Active = { ARGV[2], active } } })
-redis.call("XADD", "pub_events", "MAXLEN", "~", 10000, "*", "v", tostring(v), "payload", payload)
+redis.call("XADD", "pub_events", "MAXLEN", "~", __MAXLEN__, "*", "payload", payload)
 return v
 "#,
     )
@@ -397,6 +401,61 @@ async fn fetch_all_pubs(
     Ok((version, last_stream_id, map))
 }
 
+struct ReaderState {
+    initialized: bool,
+    ingested_version: u64,
+    last_stream_id: String,
+    last_idle_version_check: Instant,
+}
+
+enum ResyncOutcome {
+    Ok,
+    ChannelClosed,
+    RedisErr(redis::RedisError),
+}
+
+/// Fetches a full authoritative snapshot from Redis, updates reader cursor state,
+/// forwards [`SyncSignal::Snapshot`] to [`flush_task`], and refreshes [`SyncStatus`].
+async fn resync_snapshot(
+    con: &mut MultiplexedConnection,
+    state: &mut ReaderState,
+    signal_tx: &mpsc::Sender<SyncSignal>,
+    sync_status_tx: &watch::Sender<SyncStatus>,
+) -> ResyncOutcome {
+    let (version, stream_id, map) = match fetch_all_pubs(con).await {
+        Ok(res) => res,
+        Err(e) => {
+            sync_status_tx.send_modify(|s| s.connected = false);
+            return ResyncOutcome::RedisErr(e);
+        }
+    };
+
+    let now = Instant::now();
+    state.initialized = true;
+    state.ingested_version = version;
+    state.last_stream_id = stream_id.clone();
+    state.last_idle_version_check = now;
+
+    if signal_tx
+        .send(SyncSignal::Snapshot { version, map })
+        .await
+        .is_err()
+    {
+        return ResyncOutcome::ChannelClosed;
+    }
+
+    sync_status_tx.send_modify(|s| {
+        s.initialized = true;
+        s.connected = true;
+        s.ingested_version = version;
+        s.last_stream_id = stream_id;
+        s.last_poll_at = now;
+        s.last_progress_at = now;
+    });
+
+    ResyncOutcome::Ok
+}
+
 /// Stage 1 of background sync: owns a dedicated Redis connection, loads the initial snapshot,
 /// continuously drains `pub_events` via `XREAD BLOCK`, recovers from disconnects/version gaps/
 /// idle drift, and updates [`SyncStatus`] for `/readyz`.
@@ -406,11 +465,13 @@ async fn redis_stream_reader_task(
     sync_status_tx: watch::Sender<SyncStatus>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut initialized = false;
-    let mut ingested_version: u64 = 0;
-    let mut last_stream_id = "0-0".to_string();
+    let mut state = ReaderState {
+        initialized: false,
+        ingested_version: 0,
+        last_stream_id: "0-0".to_string(),
+        last_idle_version_check: Instant::now(),
+    };
     let mut reconnect_backoff = Duration::from_millis(250);
-    let mut last_idle_version_check = Instant::now();
 
     let read_options = StreamReadOptions::default()
         .count(STREAM_READ_COUNT)
@@ -428,9 +489,7 @@ async fn redis_stream_reader_task(
             }
             Err(e) => {
                 eprintln!("Redis stream reader failed to connect: {e}");
-                sync_status_tx.send_modify(|s| {
-                    s.connected = false;
-                });
+                sync_status_tx.send_modify(|s| s.connected = false);
                 tokio::select! {
                     biased;
                     _ = wait_for_shutdown(&mut shutdown_rx) => break,
@@ -442,7 +501,7 @@ async fn redis_stream_reader_task(
         };
 
         // Ensure we have an initial snapshot, or verify continuity after a reconnect.
-        let need_snapshot = if !initialized {
+        let need_snapshot = if !state.initialized {
             true
         } else {
             match con.get::<_, Option<u64>>(VERSION_KEY).await {
@@ -450,8 +509,8 @@ async fn redis_stream_reader_task(
                     let redis_v = redis_v.unwrap_or(0);
                     // If Redis was reset/restarted or fell behind our cursor, resync completely.
                     // If Redis is far ahead of our stream buffer, reload snapshot directly.
-                    redis_v < ingested_version
-                        || redis_v.saturating_sub(ingested_version) > STREAM_MAXLEN as u64
+                    redis_v < state.ingested_version
+                        || redis_v.saturating_sub(state.ingested_version) > STREAM_MAXLEN as u64
                 }
                 Err(e) => {
                     eprintln!("Redis version check on reconnect failed: {e}");
@@ -462,34 +521,11 @@ async fn redis_stream_reader_task(
         };
 
         if need_snapshot {
-            match fetch_all_pubs(&mut con).await {
-                Ok((version, stream_id, map)) => {
-                    let now = Instant::now();
-                    initialized = true;
-                    ingested_version = version;
-                    last_stream_id = stream_id.clone();
-                    last_idle_version_check = now;
-
-                    if signal_tx
-                        .send(SyncSignal::Snapshot { version, map })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-
-                    sync_status_tx.send_modify(|s| {
-                        s.initialized = true;
-                        s.connected = true;
-                        s.ingested_version = version;
-                        s.last_stream_id = stream_id;
-                        s.last_poll_at = now;
-                        s.last_progress_at = now;
-                    });
-                }
-                Err(e) => {
+            match resync_snapshot(&mut con, &mut state, &signal_tx, &sync_status_tx).await {
+                ResyncOutcome::Ok => {}
+                ResyncOutcome::ChannelClosed => break,
+                ResyncOutcome::RedisErr(e) => {
                     eprintln!("Failed to fetch pubs snapshot: {e}");
-                    sync_status_tx.send_modify(|s| s.connected = false);
                     tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut shutdown_rx) => break,
@@ -509,7 +545,7 @@ async fn redis_stream_reader_task(
         // Main stream read loop on this connection
         loop {
             let stream_keys = [STREAM_KEY];
-            let stream_ids = [last_stream_id.as_str()];
+            let stream_ids = [state.last_stream_id.as_str()];
             let xread_result = tokio::select! {
                 biased;
                 _ = wait_for_shutdown(&mut shutdown_rx) => return,
@@ -538,18 +574,16 @@ async fn redis_stream_reader_task(
 
                             match serde_json::from_str::<PubEvent>(&payload) {
                                 Ok(event) => {
-                                    if matches!(event.change, PubChange::Reload)
-                                        || event.version != ingested_version + 1
-                                    {
+                                    if event.version != state.ingested_version + 1 {
                                         eprintln!(
-                                            "Stream version discontinuity (local={ingested_version}, got={}), triggering snapshot resync",
-                                            event.version
+                                            "Stream version discontinuity (local={}, got={}), triggering snapshot resync",
+                                            state.ingested_version, event.version
                                         );
                                         gap_detected = true;
                                         break;
                                     }
-                                    ingested_version = event.version;
-                                    last_stream_id = entry_id;
+                                    state.ingested_version = event.version;
+                                    state.last_stream_id = entry_id;
                                     batch.push(event);
                                 }
                                 Err(e) => {
@@ -565,33 +599,13 @@ async fn redis_stream_reader_task(
                     }
 
                     if gap_detected {
-                        match fetch_all_pubs(&mut con).await {
-                            Ok((version, stream_id, map)) => {
-                                let now = Instant::now();
-                                ingested_version = version;
-                                last_stream_id = stream_id.clone();
-                                last_idle_version_check = now;
-
-                                if signal_tx
-                                    .send(SyncSignal::Snapshot { version, map })
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-
-                                sync_status_tx.send_modify(|s| {
-                                    s.initialized = true;
-                                    s.connected = true;
-                                    s.ingested_version = version;
-                                    s.last_stream_id = stream_id;
-                                    s.last_poll_at = now;
-                                    s.last_progress_at = now;
-                                });
-                            }
-                            Err(e) => {
+                        match resync_snapshot(&mut con, &mut state, &signal_tx, &sync_status_tx)
+                            .await
+                        {
+                            ResyncOutcome::Ok => {}
+                            ResyncOutcome::ChannelClosed => return,
+                            ResyncOutcome::RedisErr(e) => {
                                 eprintln!("Failed snapshot resync after stream gap: {e}");
-                                sync_status_tx.send_modify(|s| s.connected = false);
                                 break;
                             }
                         }
@@ -600,7 +614,8 @@ async fn redis_stream_reader_task(
                         if signal_tx.send(SyncSignal::Events(batch)).await.is_err() {
                             return;
                         }
-                        let stream_id_copy = last_stream_id.clone();
+                        let stream_id_copy = state.last_stream_id.clone();
+                        let ingested_version = state.ingested_version;
                         sync_status_tx.send_modify(|s| {
                             s.connected = true;
                             s.ingested_version = ingested_version;
@@ -618,39 +633,30 @@ async fn redis_stream_reader_task(
                         s.last_poll_at = now;
                     });
 
-                    if now.duration_since(last_idle_version_check) >= IDLE_VERSION_CHECK_INTERVAL {
-                        last_idle_version_check = now;
+                    if now.duration_since(state.last_idle_version_check)
+                        >= IDLE_VERSION_CHECK_INTERVAL
+                    {
+                        state.last_idle_version_check = now;
                         match con.get::<_, Option<u64>>(VERSION_KEY).await {
                             Ok(redis_v) => {
                                 let redis_v = redis_v.unwrap_or(0);
-                                if redis_v != ingested_version {
+                                if redis_v != state.ingested_version {
                                     eprintln!(
-                                        "Idle version drift detected (local={ingested_version}, redis={redis_v}), resyncing"
+                                        "Idle version drift detected (local={}, redis={redis_v}), resyncing",
+                                        state.ingested_version
                                     );
-                                    match fetch_all_pubs(&mut con).await {
-                                        Ok((version, stream_id, map)) => {
-                                            let resync_now = Instant::now();
-                                            ingested_version = version;
-                                            last_stream_id = stream_id.clone();
-                                            if signal_tx
-                                                .send(SyncSignal::Snapshot { version, map })
-                                                .await
-                                                .is_err()
-                                            {
-                                                return;
-                                            }
-                                            sync_status_tx.send_modify(|s| {
-                                                s.initialized = true;
-                                                s.connected = true;
-                                                s.ingested_version = version;
-                                                s.last_stream_id = stream_id;
-                                                s.last_poll_at = resync_now;
-                                                s.last_progress_at = resync_now;
-                                            });
-                                        }
-                                        Err(e) => {
+                                    match resync_snapshot(
+                                        &mut con,
+                                        &mut state,
+                                        &signal_tx,
+                                        &sync_status_tx,
+                                    )
+                                    .await
+                                    {
+                                        ResyncOutcome::Ok => {}
+                                        ResyncOutcome::ChannelClosed => return,
+                                        ResyncOutcome::RedisErr(e) => {
                                             eprintln!("Idle resync failed: {e}");
-                                            sync_status_tx.send_modify(|s| s.connected = false);
                                             break;
                                         }
                                     }
@@ -689,15 +695,13 @@ async fn flush_task(
     let mut current_version: u64 = 0;
 
     let mut last_pubs_map: HashMap<Uuid, Pub> = HashMap::new();
-    let mut last_count_map: HashMap<Uuid, Pub> = HashMap::new();
+    let mut last_count_map: Arc<HashMap<Uuid, Pub>> = Arc::new(HashMap::new());
     let mut last_pubs_version: u64 = 0;
     let mut last_count_version: u64 = 0;
     let mut last_rendered_pubs: Arc<str> = Arc::from("");
 
     let mut pubs_dirty: HashSet<Uuid> = HashSet::new();
     let mut count_dirty: HashSet<Uuid> = HashSet::new();
-    let mut pubs_needs_reload = false;
-    let mut count_needs_reload = false;
 
     let mut count_interval = tokio::time::interval(flush_config.count_interval);
     count_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -715,23 +719,22 @@ async fn flush_task(
                 };
                 match signal {
                     SyncSignal::Snapshot { version, map } => {
-                        current_map = map.clone();
+                        let shared_map = Arc::new(map);
+                        current_map = (*shared_map).clone();
+                        last_pubs_map = (*shared_map).clone();
+                        last_count_map = shared_map;
                         current_version = version;
-                        last_pubs_map = map.clone();
-                        last_count_map = map.clone();
                         last_pubs_version = version;
                         last_count_version = version;
                         pubs_dirty.clear();
                         count_dirty.clear();
-                        pubs_needs_reload = false;
-                        count_needs_reload = false;
 
                         last_rendered_pubs = pubs_markup(current_map.iter()).into_string().into();
 
                         let _ = pubs_watch_tx.send(Arc::new(PubsCache {
                             pubs_version: last_pubs_version,
                             count_version: last_count_version,
-                            map: last_count_map.clone(),
+                            map: Arc::clone(&last_count_map),
                             rendered_pubs: last_rendered_pubs.clone(),
                         }));
 
@@ -750,8 +753,6 @@ async fn flush_task(
                                 event.change,
                                 &mut pubs_dirty,
                                 &mut count_dirty,
-                                &mut pubs_needs_reload,
-                                &mut count_needs_reload,
                             );
                             current_version = event.version;
                         }
@@ -759,78 +760,68 @@ async fn flush_task(
                 }
             }
             _ = count_interval.tick() => {
-                if !count_needs_reload && count_dirty.is_empty() {
+                if count_dirty.is_empty() {
                     continue;
                 }
 
-                let broadcast_updates = if count_needs_reload {
-                    last_count_map = current_map.clone();
-                    count_dirty.clear();
-                    count_needs_reload = false;
-                    Some(CountUpdates::Reload)
-                } else {
-                    let deltas =
-                        build_count_coalesced_partials(&last_count_map, &current_map, &count_dirty);
+                let deltas =
+                    build_count_coalesced_partials(&last_count_map, &current_map, &count_dirty);
+
+                let map_changed = count_dirty
+                    .iter()
+                    .any(|key| last_count_map.get(key) != current_map.get(key));
+                if map_changed {
+                    let map = Arc::make_mut(&mut last_count_map);
                     for key in count_dirty.drain() {
                         if let Some(p) = current_map.get(&key) {
-                            last_count_map.insert(key, p.clone());
+                            map.insert(key, p.clone());
                         } else {
-                            last_count_map.remove(&key);
+                            map.remove(&key);
                         }
                     }
-                    if deltas.is_empty() {
-                        None
-                    } else {
-                        Some(CountUpdates::Delta(Arc::new(deltas)))
-                    }
-                };
+                } else {
+                    count_dirty.clear();
+                }
 
                 last_count_version = current_version;
                 let _ = pubs_watch_tx.send(Arc::new(PubsCache {
                     pubs_version: last_pubs_version,
                     count_version: last_count_version,
-                    map: last_count_map.clone(),
+                    map: Arc::clone(&last_count_map),
                     rendered_pubs: last_rendered_pubs.clone(),
                 }));
 
-                if let Some(updates) = broadcast_updates {
+                if !deltas.is_empty() {
                     let _ = count_sse_tx.send(CountBroadcast {
                         version: last_count_version,
-                        updates,
+                        updates: CountUpdates::Delta(Arc::new(deltas)),
                     });
                 }
             }
             _ = pubs_interval.tick() => {
-                if !pubs_needs_reload && pubs_dirty.is_empty() {
+                if pubs_dirty.is_empty() {
                     continue;
                 }
 
-                let rendered_pubs: Arc<str> = pubs_markup(current_map.iter()).into_string().into();
-                let snippet: Arc<str> = if pubs_needs_reload {
-                    last_pubs_map = current_map.clone();
-                    pubs_dirty.clear();
-                    pubs_needs_reload = false;
-                    pubs_list_partial(rendered_pubs.as_ref()).into_string().into()
-                } else {
-                    let html =
-                        build_pubs_coalesced_partial(&last_pubs_map, &current_map, &pubs_dirty);
-                    for key in pubs_dirty.drain() {
-                        if let Some(p) = current_map.get(&key) {
-                            last_pubs_map.insert(key, p.clone());
-                        } else {
-                            last_pubs_map.remove(&key);
-                        }
+                let snippet: Arc<str> =
+                    build_pubs_coalesced_partial(&last_pubs_map, &current_map, &pubs_dirty).into();
+                for key in pubs_dirty.drain() {
+                    if let Some(p) = current_map.get(&key) {
+                        last_pubs_map.insert(key, p.clone());
+                    } else {
+                        last_pubs_map.remove(&key);
                     }
-                    html.into()
-                };
+                }
 
                 last_pubs_version = current_version;
-                last_rendered_pubs = rendered_pubs;
+                if !snippet.is_empty() {
+                    last_rendered_pubs = pubs_markup(current_map.iter()).into_string().into();
+                }
 
                 let _ = pubs_watch_tx.send(Arc::new(PubsCache {
                     pubs_version: last_pubs_version,
                     count_version: last_count_version,
-                    map: last_count_map.clone(),
+                    map: Arc::clone(&last_count_map),
                     rendered_pubs: last_rendered_pubs.clone(),
                 }));
 
@@ -852,8 +843,6 @@ fn apply_event(
     change: PubChange,
     pubs_dirty: &mut HashSet<Uuid>,
     count_dirty: &mut HashSet<Uuid>,
-    pubs_needs_reload: &mut bool,
-    count_needs_reload: &mut bool,
 ) {
     match change {
         PubChange::Count(key, count) => {
@@ -881,10 +870,6 @@ fn apply_event(
                 pubs_dirty.insert(key);
                 count_dirty.insert(key);
             }
-        }
-        PubChange::Reload => {
-            *pubs_needs_reload = true;
-            *count_needs_reload = true;
         }
     }
 }

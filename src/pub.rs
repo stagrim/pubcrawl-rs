@@ -42,7 +42,6 @@ pub enum PubChange {
     Queue(Uuid, Queue),
     UpdateEntirePub(Uuid, Pub),
     Active(Uuid, bool),
-    Reload,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -79,7 +78,7 @@ pub struct CountBroadcast {
 pub struct PubsCache {
     pub pubs_version: u64,
     pub count_version: u64,
-    pub map: HashMap<Uuid, Pub>,
+    pub map: Arc<HashMap<Uuid, Pub>>,
     pub rendered_pubs: Arc<str>,
 }
 
@@ -88,7 +87,7 @@ impl Default for PubsCache {
         Self {
             pubs_version: 0,
             count_version: 0,
-            map: HashMap::new(),
+            map: Arc::new(HashMap::new()),
             rendered_pubs: Arc::from(""),
         }
     }
