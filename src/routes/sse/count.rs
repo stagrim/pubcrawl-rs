@@ -15,7 +15,10 @@ use crate::{
     r#pub::CountUpdates,
     routes::{
         count::{AuthenticatedPub, count_snapshot_partial},
-        sse::pubs::{VersionQuery, sse_headers, wait_for_shutdown},
+        sse::pubs::{
+            AHEAD_CLIENT_WAIT, VersionQuery, extract_client_version, sse_headers,
+            wait_for_shutdown, wait_until_caught_up,
+        },
     },
 };
 
@@ -26,37 +29,40 @@ pub async fn count(
     Query(VersionQuery { v }): Query<VersionQuery>,
     headers: HeaderMap,
     State(AppState {
-        pubs,
+        mut pubs,
         count_sse_tx,
         mut shutdown_rx,
         ..
     }): State<AppState>,
 ) -> impl IntoResponse {
-    let mut rx = count_sse_tx.subscribe();
-
-    let client_version = headers
-        .get("last-event-id")
-        .and_then(|val| val.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .or(v);
-
-    let (initial_event, mut last_sent_version) = {
-        let cache = pubs.borrow().clone();
-        if client_version.is_none_or(|cv| cv < cache.count_version) {
-            let evt = cache.map.get(&key).map(|p| {
-                Event::default()
-                    .id(cache.count_version.to_string())
-                    .data(count_snapshot_partial(&key, p).into_string())
-            });
-            (evt, cache.count_version)
-        } else {
-            (None, client_version.unwrap_or(0).max(cache.count_version))
-        }
-    };
+    let client_version = extract_client_version(&headers, v);
 
     let stream = async_stream::stream! {
-        if let Some(evt) = initial_event {
-            yield Ok::<Event, Infallible>(evt);
+        wait_until_caught_up(
+            &mut pubs,
+            &mut shutdown_rx,
+            client_version,
+            AHEAD_CLIENT_WAIT,
+            |c| c.count_version,
+        )
+        .await;
+        if *shutdown_rx.borrow() {
+            return;
+        }
+
+        // Subscribe before reading the snapshot so we cannot miss any flush in between.
+        let mut rx = count_sse_tx.subscribe();
+        let cache = pubs.borrow().clone();
+        let mut last_sent_version = cache.count_version;
+
+        if client_version != Some(cache.count_version)
+            && let Some(p) = cache.map.get(&key)
+        {
+            yield Ok::<Event, Infallible>(
+                Event::default()
+                    .id(cache.count_version.to_string())
+                    .data(count_snapshot_partial(&key, p).into_string()),
+            );
         }
 
         loop {
