@@ -20,6 +20,6 @@ install:
 
 # TODO: Check if the user has parallel during install
 compress:
-	find "./static" -type f -regex ".*\(css\|js\)$\" | parallel -j$(shell nproc) 'zstd -19fk {}'
-	find "./static" -type f -regex ".*\(css\|js\)$\" | parallel -j$(shell nproc) 'gzip -9fk {}'
-	find "./static" -type f -regex ".*\(css\|js\)$\" | parallel -j$(shell nproc) 'brotli -9fk {}'
+	find "./static" -type f \( -name '*.css' -o -name '*.js' \) | parallel -j$(shell nproc) 'zstd -19fk {}'
+	find "./static" -type f \( -name '*.css' -o -name '*.js' \) | parallel -j$(shell nproc) 'gzip -9fk {}'
+	find "./static" -type f \( -name '*.css' -o -name '*.js' \) | parallel -j$(shell nproc) 'brotli -9fk {}'

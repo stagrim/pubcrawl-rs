@@ -1,0 +1,10 @@
+.git
+.env
+target
+node_modules
+dev
+static/css/style.min.css
+*.br
+*.gz
+*.zst
+todo.md
