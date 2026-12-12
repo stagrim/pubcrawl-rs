@@ -4,7 +4,7 @@ use std::{env, sync::Arc, time::Duration};
 use axum::http::{HeaderValue, header};
 use axum::{
     Router,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use dotenvy::dotenv;
 use listenfd::ListenFd;
@@ -216,6 +216,7 @@ async fn main() {
                 .route("/create", post(routes::admin::create_pub))
                 .route("/update", post(routes::admin::update_pub))
                 .route("/active", post(routes::admin::toggle_active))
+                .route("/{key}", delete(routes::admin::delete_pub))
                 .route("/increase", post(routes::count::increase))
                 .route("/set_queue", post(routes::count::set_queue)),
         )

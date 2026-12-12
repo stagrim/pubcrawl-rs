@@ -2,7 +2,7 @@ use std::{collections::HashMap, net::SocketAddr};
 
 use axum::{
     Form,
-    extract::{ConnectInfo, FromRequestParts, State},
+    extract::{ConnectInfo, FromRequestParts, Path, State},
     http::{HeaderMap, StatusCode, request::Parts},
     response::IntoResponse,
 };
@@ -243,8 +243,15 @@ fn pub_markup(key: &Uuid, p: &Pub) -> Markup {
                     }
 
                     div class="flex flex-row md:flex-col gap-3 md:gap-1" {
-                        button class="btn btn-secondary flex-1" {"Save"}
-                        button class="btn btn-error flex-1" hx-delete="" hx-include="closest form" hx-confirm="test" {"Remove"}
+                        button class="btn btn-secondary flex-1" type="submit" { "Save" }
+                        button
+                            class="btn btn-error flex-1"
+                            type="button"
+                            hx-delete={"/pub/"(key)}
+                            hx-target={"#"(ids::pub_admin_card(key))}
+                            hx-swap="delete"
+                            hx-confirm={"Are you sure you want to delete \""(p.name)"\"?"}
+                        { "Remove" }
                     }
                 }
 
@@ -391,6 +398,20 @@ pub async fn toggle_active(
         .map(|_| StatusCode::NO_CONTENT)
         .map_err(|e| {
             eprintln!("Failed to toggle active for pub {key}: {e}");
+            StatusCode::SERVICE_UNAVAILABLE
+        })
+}
+
+pub async fn delete_pub(
+    _: AuthenticatedAdmin,
+    State(AppState { mut con, .. }): State<AppState>,
+    Path(key): Path<Uuid>,
+) -> Result<StatusCode, StatusCode> {
+    db::delete_pub_in_redis(&mut con, key)
+        .await
+        .map(|_| StatusCode::OK)
+        .map_err(|e| {
+            eprintln!("Failed to delete pub {key}: {e}");
             StatusCode::SERVICE_UNAVAILABLE
         })
 }

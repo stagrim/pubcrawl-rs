@@ -42,6 +42,7 @@ pub enum PubChange {
     Queue(Uuid, Queue),
     UpdateEntirePub(Uuid, Pub),
     Active(Uuid, bool),
+    DeletePub(Uuid),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

@@ -186,6 +186,20 @@ return v
     )
 });
 
+static DELETE_PUB_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    lua_script(
+        r#"
+if redis.call("DEL", KEYS[1]) == 0 then
+    return 0
+end
+local v = redis.call("INCR", "pub_version")
+local payload = cjson.encode({ version = v, change = { DeletePub = ARGV[1] } })
+redis.call("XADD", "pub_events", "MAXLEN", "~", __MAXLEN__, "*", "payload", payload)
+return v
+"#,
+    )
+});
+
 static FETCH_ALL_PUBS_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
         r#"
@@ -309,6 +323,16 @@ pub async fn toggle_active_in_redis(
     TOGGLE_ACTIVE_SCRIPT
         .key(format!("pub:{key}"))
         .arg(if active { "1" } else { "0" })
+        .arg(key.to_string())
+        .invoke_async(con)
+        .await
+}
+
+/// Atomically deletes a pub hash from Redis and appends a `DeletePub` event to `pub_events`.
+/// Returns `0` if the pub did not exist. Called by `DELETE /pub/{key}`.
+pub async fn delete_pub_in_redis(con: &mut ConnectionManager, key: Uuid) -> RedisResult<u64> {
+    DELETE_PUB_SCRIPT
+        .key(format!("pub:{key}"))
         .arg(key.to_string())
         .invoke_async(con)
         .await
@@ -871,6 +895,12 @@ fn apply_event(
                 count_dirty.insert(key);
             }
         }
+        PubChange::DeletePub(key) => {
+            if map.remove(&key).is_some() {
+                pubs_dirty.insert(key);
+                count_dirty.insert(key);
+            }
+        }
     }
 }
 
@@ -1055,5 +1085,27 @@ mod tests {
         let count_partials = build_count_coalesced_partials(&prev, &curr, &dirty);
         assert!(count_partials[&key].contains("count-title"));
         assert!(count_partials[&key].contains("Renamed Pub"));
+    }
+
+    #[test]
+    fn deletes_pub_and_deserializes_lua_payload() {
+        let key = Uuid::new_v4();
+        let lua_json = format!(r#"{{"version":7,"change":{{"DeletePub":"{key}"}}}}"#);
+        let event: PubEvent = serde_json::from_str(&lua_json).unwrap();
+        assert_eq!(event.version, 7);
+
+        let prev = HashMap::from([(key, sample_pub(10, true))]);
+        let mut curr = prev.clone();
+        let mut pubs_dirty = HashSet::new();
+        let mut count_dirty = HashSet::new();
+
+        apply_event(&mut curr, event.change, &mut pubs_dirty, &mut count_dirty);
+        assert!(!curr.contains_key(&key));
+        assert!(pubs_dirty.contains(&key));
+        assert!(count_dirty.contains(&key));
+
+        let pubs_html = build_pubs_coalesced_partial(&prev, &curr, &pubs_dirty);
+        assert!(pubs_html.contains("hx-swap=\"delete\""));
+        assert!(build_count_coalesced_partials(&prev, &curr, &count_dirty).is_empty());
     }
 }
