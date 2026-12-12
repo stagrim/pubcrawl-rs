@@ -204,6 +204,7 @@ async fn main() {
     let app = Router::new()
         .merge(html_routes)
         .route("/api/pubs", get(routes::pubs::pubs_json))
+        .route("/api/admin/pubs", get(routes::admin::admin_pubs_json))
         .route("/healthz", get(routes::health::healthz))
         .route("/readyz", get(routes::health::readyz))
         .route("/admin/login", post(routes::admin::login))

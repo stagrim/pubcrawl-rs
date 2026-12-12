@@ -1,13 +1,13 @@
 use std::{collections::HashMap, net::SocketAddr};
 
 use axum::{
-    Form,
+    Form, Json,
     extract::{ConnectInfo, FromRequestParts, Path, State},
-    http::{HeaderMap, StatusCode, request::Parts},
+    http::{HeaderMap, StatusCode, header, request::Parts},
     response::IntoResponse,
 };
 use maud::{Markup, html};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 use tower_cookies::{Cookie, Cookies, cookie::SameSite};
 use uuid::Uuid;
@@ -17,6 +17,7 @@ use crate::{
     r#pub::{Pub, Queue},
     routes::{
         count::{CHECK_BANNED_SCRIPT, RECORD_FAIL_SCRIPT, client_ip},
+        pubs::pub_order_weight,
         utils::{base_templates, ids, theme_extractor::ExplicitTheme},
     },
 };
@@ -32,6 +33,15 @@ fn verify_admin_cookie(cookies: &Cookies, state: &AppState) -> bool {
         .is_some_and(|key| key == state.admin_key)
 }
 
+fn verify_admin_bearer(headers: &HeaderMap, admin_key: Uuid) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .and_then(|token| Uuid::parse_str(token.trim()).ok())
+        .is_some_and(|key| key == admin_key)
+}
+
 impl FromRequestParts<AppState> for AuthenticatedAdmin {
     type Rejection = (StatusCode, &'static str);
 
@@ -39,6 +49,10 @@ impl FromRequestParts<AppState> for AuthenticatedAdmin {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if verify_admin_bearer(&parts.headers, state.admin_key) {
+            return Ok(AuthenticatedAdmin);
+        }
+
         let cookies = Cookies::from_request_parts(parts, state)
             .await
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to get cookies"))?;
@@ -414,4 +428,71 @@ pub async fn delete_pub(
             eprintln!("Failed to delete pub {key}: {e}");
             StatusCode::SERVICE_UNAVAILABLE
         })
+}
+
+#[derive(Serialize)]
+pub struct AdminPub {
+    pub id: Uuid,
+    pub name: String,
+    pub color: String,
+    pub count: usize,
+    pub capacity: usize,
+    pub queue: Queue,
+    pub active: bool,
+    pub count_key: String,
+}
+
+fn admin_pubs(pubs: &HashMap<Uuid, Pub>) -> Vec<AdminPub> {
+    let mut list = pubs
+        .iter()
+        .map(|(key, p)| (*key, p, pub_order_weight(p)))
+        .collect::<Vec<_>>();
+    list.sort_unstable_by_key(|(_, p, weight)| (!p.active, -weight));
+
+    list.into_iter()
+        .map(|(id, p, _)| AdminPub {
+            id,
+            name: p.name.clone(),
+            color: p.color.clone(),
+            count: p.count,
+            capacity: p.capacity,
+            queue: p.queue.clone(),
+            active: p.active,
+            count_key: p.count_key.clone(),
+        })
+        .collect()
+}
+
+pub async fn admin_pubs_json(
+    _: AuthenticatedAdmin,
+    State(state): State<AppState>,
+) -> Json<Vec<AdminPub>> {
+    let cache = state.pubs.borrow().clone();
+    Json(admin_pubs(&cache.map))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    #[test]
+    fn bearer_auth_accepts_matching_admin_uuid_only() {
+        let admin_key = Uuid::new_v4();
+        let mut headers = HeaderMap::new();
+        assert!(!verify_admin_bearer(&headers, admin_key));
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", Uuid::new_v4())).unwrap(),
+        );
+        assert!(!verify_admin_bearer(&headers, admin_key));
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {admin_key}")).unwrap(),
+        );
+        assert!(verify_admin_bearer(&headers, admin_key));
+    }
 }
