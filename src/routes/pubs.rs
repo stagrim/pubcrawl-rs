@@ -1,7 +1,8 @@
 use std::{collections::hash_map::Iter, ops::Div};
 
-use axum::{extract::State, response::IntoResponse};
+use axum::{Json, extract::State, response::IntoResponse};
 use maud::{Markup, PreEscaped, html};
+use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
@@ -9,6 +10,41 @@ use crate::{
     r#pub::{Pub, Queue},
     routes::utils::{base_templates, ids, theme_extractor::ExplicitTheme},
 };
+
+#[derive(Serialize)]
+pub struct PublicPub {
+    pub id: Uuid,
+    pub name: String,
+    pub color: String,
+    pub count: usize,
+    pub capacity: usize,
+    pub queue: Queue,
+}
+
+fn public_pubs(pubs: Iter<Uuid, Pub>) -> Vec<PublicPub> {
+    let mut active = pubs
+        .filter(|(_, p)| p.active)
+        .map(|(key, p)| (*key, p, pub_order_weight(p)))
+        .collect::<Vec<_>>();
+    active.sort_unstable_by_key(|(_, _, weight)| -weight);
+
+    active
+        .into_iter()
+        .map(|(id, p, _)| PublicPub {
+            id,
+            name: p.name.clone(),
+            color: p.color.clone(),
+            count: p.count,
+            capacity: p.capacity,
+            queue: p.queue.clone(),
+        })
+        .collect()
+}
+
+pub async fn pubs_json(State(state): State<AppState>) -> Json<Vec<PublicPub>> {
+    let cache = state.pubs.borrow().clone();
+    Json(public_pubs(cache.map.iter()))
+}
 
 pub async fn pubs(
     State(state): State<AppState>,
@@ -183,4 +219,67 @@ fn is_black_text(color: &str) -> bool {
     };
 
     (r * 299 + g * 587 + b * 114) > 125_000
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn public_pubs_filters_inactive_sorts_by_occupancy_and_omits_count_key() {
+        let low_id = Uuid::new_v4();
+        let high_id = Uuid::new_v4();
+        let hidden_id = Uuid::new_v4();
+
+        let map = HashMap::from([
+            (
+                low_id,
+                Pub {
+                    name: "Quiet Pub".into(),
+                    color: "#112233".into(),
+                    count: 10,
+                    capacity: 100,
+                    queue: Queue::Short,
+                    active: true,
+                    count_key: "secret-low".into(),
+                },
+            ),
+            (
+                high_id,
+                Pub {
+                    name: "Busy Pub".into(),
+                    color: "#ff0000".into(),
+                    count: 80,
+                    capacity: 100,
+                    queue: Queue::Long,
+                    active: true,
+                    count_key: "secret-high".into(),
+                },
+            ),
+            (
+                hidden_id,
+                Pub {
+                    name: "Hidden Pub".into(),
+                    color: "#000000".into(),
+                    count: 99,
+                    capacity: 100,
+                    queue: Queue::Medium,
+                    active: false,
+                    count_key: "secret-hidden".into(),
+                },
+            ),
+        ]);
+
+        let list = public_pubs(map.iter());
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, high_id);
+        assert_eq!(list[1].id, low_id);
+
+        let json = serde_json::to_string(&list).unwrap();
+        assert!(!json.contains("count_key"));
+        assert!(!json.contains("secret-"));
+        assert!(!json.contains("Hidden Pub"));
+    }
 }
