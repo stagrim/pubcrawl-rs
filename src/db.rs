@@ -60,6 +60,10 @@ fn lua_script(template: &str) -> redis::Script {
 static UPDATE_PUB_COUNT_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
     lua_script(
         r#"
+if redis.call("EXISTS", KEYS[1]) == 0 then
+    return redis.error_reply("ERR pub not found")
+end
+
 local delta = tonumber(ARGV[1])
 if not delta or delta ~= math.floor(delta) then
     return redis.error_reply("delta must be an integer")
@@ -89,6 +93,9 @@ return { new_count, v }
 static SET_QUEUE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
     lua_script(
         r#"
+if redis.call("EXISTS", KEYS[1]) == 0 then
+    return redis.error_reply("ERR pub not found")
+end
 redis.call("HSET", KEYS[1], "queue", ARGV[1])
 local v = redis.call("INCR", "pub_version")
 local payload = cjson.encode({ version = v, change = { Queue = { ARGV[2], ARGV[1] } } })
@@ -138,6 +145,9 @@ return v
 static UPDATE_ENTIRE_PUB_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
     lua_script(
         r#"
+if redis.call("EXISTS", KEYS[1]) == 0 then
+    return redis.error_reply("ERR pub not found")
+end
 local active_raw = redis.call("HGET", KEYS[1], "active")
 local active = (active_raw == false) or (active_raw == "1") or (active_raw == "true")
 redis.call("HSET", KEYS[1],
@@ -176,6 +186,9 @@ return active and 1 or 0
 static TOGGLE_ACTIVE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
     lua_script(
         r#"
+if redis.call("EXISTS", KEYS[1]) == 0 then
+    return redis.error_reply("ERR pub not found")
+end
 local active = (ARGV[1] == "1")
 redis.call("HSET", KEYS[1], "active", ARGV[1])
 local v = redis.call("INCR", "pub_version")
