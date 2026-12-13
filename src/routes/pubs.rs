@@ -3,6 +3,7 @@ use std::{collections::hash_map::Iter, ops::Div};
 use axum::{Json, extract::State, response::IntoResponse};
 use maud::{Markup, PreEscaped, html};
 use serde::Serialize;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
@@ -11,7 +12,7 @@ use crate::{
     routes::utils::{base_templates, ids, theme_extractor::ExplicitTheme},
 };
 
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
 pub struct PublicPub {
     pub id: Uuid,
     pub name: String,
@@ -41,6 +42,15 @@ fn public_pubs(pubs: Iter<Uuid, Pub>) -> Vec<PublicPub> {
         .collect()
 }
 
+/// List all active pubs sorted by occupancy ratio (same data shown on `/`).
+#[utoipa::path(
+    get,
+    path = "/api/pubs",
+    tag = "Pubs",
+    responses(
+        (status = 200, description = "Active pubs sorted by occupancy", body = [PublicPub])
+    )
+)]
 pub async fn pubs_json(State(state): State<AppState>) -> Json<Vec<PublicPub>> {
     let cache = state.pubs.borrow().clone();
     Json(public_pubs(cache.map.iter()))

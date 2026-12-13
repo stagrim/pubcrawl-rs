@@ -73,6 +73,17 @@ pub(crate) async fn wait_until_caught_up(
 
 /// SSE endpoint (`GET /pub-updates`) streaming 1s-coalesced HTML partials to `/` viewers.
 /// Sends a full catch-up snapshot if the client is out of sync or lags past the broadcast buffer.
+#[utoipa::path(
+    get,
+    path = "/pub-updates",
+    tag = "Pubs",
+    params(
+        ("v" = Option<u64>, Query, description = "Client's last known pub_version (overridden by `Last-Event-ID` header on reconnect)")
+    ),
+    responses(
+        (status = 200, description = "Server-Sent Events stream of coalesced HTML partials", content_type = "text/event-stream")
+    )
+)]
 pub async fn pub_updates(
     State(AppState {
         mut pubs,

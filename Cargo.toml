@@ -30,6 +30,8 @@ tower-http = { version = "0.6.6", features = [
     "compression-zstd",
 ] }
 tower-livereload = "0.9.6"
+utoipa = { version = "6.0.0", features = ["axum_extras", "uuid"] }
+utoipa-swagger-ui = { version = "10.0.2", features = ["axum", "vendored"] }
 uuid = { version = "1.29.0", features = ["serde", "v4"] }
 
 [profile.release]

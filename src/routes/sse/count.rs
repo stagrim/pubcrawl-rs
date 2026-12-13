@@ -24,6 +24,19 @@ use crate::{
 
 /// SSE endpoint (`GET /count/updates`) streaming 200ms-coalesced partials for the
 /// authenticated pub on `/count`, with full snapshot catch-up on reconnect or lag.
+#[utoipa::path(
+    get,
+    path = "/count/updates",
+    tag = "Counter",
+    security(("count_cookie" = [])),
+    params(
+        ("v" = Option<u64>, Query, description = "Client's last known pub_version (overridden by `Last-Event-ID` header on reconnect)")
+    ),
+    responses(
+        (status = 200, description = "Server-Sent Events stream of coalesced HTML partials for the authenticated pub", content_type = "text/event-stream"),
+        (status = 401, description = "Missing or invalid `count_auth` cookie")
+    )
+)]
 pub async fn count(
     AuthenticatedPub(key): AuthenticatedPub,
     Query(VersionQuery { v }): Query<VersionQuery>,

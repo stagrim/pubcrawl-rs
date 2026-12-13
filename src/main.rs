@@ -24,6 +24,8 @@ use tower_http::services::ServeDir;
 use tower_http::{compression::CompressionLayer, set_header::SetResponseHeaderLayer};
 #[cfg(debug_assertions)]
 use tower_livereload::LiveReloadLayer;
+use utoipa::OpenApi;
+use utoipa_swagger_ui::SwaggerUi;
 use uuid::Uuid;
 
 use crate::{
@@ -203,6 +205,10 @@ async fn main() {
     // TODO: Create a etag system for html routes?
     let app = Router::new()
         .merge(html_routes)
+        .merge(
+            SwaggerUi::new("/swagger-ui")
+                .url("/api-docs/openapi.json", routes::docs::ApiDoc::openapi()),
+        )
         .route("/api/pubs", get(routes::pubs::pubs_json))
         .route("/api/admin/pubs", get(routes::admin::admin_pubs_json))
         .route("/healthz", get(routes::health::healthz))

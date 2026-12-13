@@ -7,6 +7,7 @@ use axum::{
     response::IntoResponse,
 };
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use crate::{AppState, db};
 
@@ -19,13 +20,13 @@ pub struct ReadyConfig {
     pub max_flush_delay: Duration,
 }
 
-#[derive(Serialize)]
-struct HealthResponse {
+#[derive(Serialize, ToSchema)]
+pub(crate) struct HealthResponse {
     status: &'static str,
 }
 
-#[derive(Serialize)]
-struct ReadyResponse {
+#[derive(Serialize, ToSchema)]
+pub(crate) struct ReadyResponse {
     status: &'static str,
     initialized: bool,
     connected: bool,
@@ -91,6 +92,14 @@ fn evaluate_readiness(input: &ReadinessInput, cfg: &ReadyConfig) -> (StatusCode,
 }
 
 /// Kubernetes liveness probe (`GET /healthz`): confirms the HTTP server is responsive.
+#[utoipa::path(
+    get,
+    path = "/healthz",
+    tag = "Health",
+    responses(
+        (status = 200, description = "Server is responsive", body = HealthResponse)
+    )
+)]
 pub async fn healthz() -> impl IntoResponse {
     (
         StatusCode::OK,
@@ -102,6 +111,15 @@ pub async fn healthz() -> impl IntoResponse {
 /// Kubernetes readiness & sync probe (`GET /readyz`): verifies initial load, stream reader
 /// connectivity/heartbeat, live Redis `pub_version` lag, and flush freshness. Returns `503`
 /// whenever this replica falls out of sync.
+#[utoipa::path(
+    get,
+    path = "/readyz",
+    tag = "Health",
+    responses(
+        (status = 200, description = "Replica is initialized and in sync with Redis", body = ReadyResponse),
+        (status = 503, description = "Replica is initializing, disconnected, or lagging behind Redis", body = ReadyResponse)
+    )
+)]
 pub async fn readyz(State(mut state): State<AppState>) -> impl IntoResponse {
     let sync = state.sync_status.borrow().clone();
     let cache = state.pubs.borrow().clone();

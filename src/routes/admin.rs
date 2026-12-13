@@ -10,6 +10,7 @@ use maud::{Markup, html};
 use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 use tower_cookies::{Cookie, Cookies, cookie::SameSite};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
@@ -107,11 +108,24 @@ fn login_markup(error: Option<&str>) -> Markup {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
+#[schema(as = AdminLoginRequest)]
 pub struct LoginRequest {
+    /// Admin UUID (`ADMIN_PASSWORD`).
     password: String,
 }
 
+/// Authenticate as admin with `ADMIN_PASSWORD` UUID and set the `admin_auth` cookie.
+/// Returns HTML for HTMX (API clients can also use `Authorization: Bearer <uuid>` directly).
+#[utoipa::path(
+    post,
+    path = "/admin/login",
+    tag = "Admin",
+    request_body(content = LoginRequest, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 200, description = "Sets `admin_auth` cookie on valid UUID; returns admin panel or login error HTML", content_type = "text/html")
+    )
+)]
 pub async fn login(
     State(mut state): State<AppState>,
     cookies: Cookies,
@@ -152,6 +166,16 @@ pub async fn login(
     }
 }
 
+/// Clear the `admin_auth` cookie and log out the admin session.
+/// Returns HTML for HTMX (API clients may ignore the body).
+#[utoipa::path(
+    post,
+    path = "/admin/logout",
+    tag = "Admin",
+    responses(
+        (status = 200, description = "Clears `admin_auth` cookie and returns login HTML", content_type = "text/html")
+    )
+)]
 pub async fn logout(cookies: Cookies) -> impl IntoResponse {
     let mut cookie = Cookie::new(ADMIN_COOKIE_NAME, "");
     cookie.set_path("/");
@@ -300,14 +324,30 @@ fn pub_admin_card_partial(key: &Uuid, p: &Pub) -> Markup {
 
 //TODO: Make sure that count_key is unique
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 pub struct CreatePub {
     name: String,
     capacity: usize,
+    /// Hex color string, like `#F280A1`.
     color: String,
+    /// Secret key used by door counters to log in to `/count`.
     count_key: String,
 }
 
+/// Create a new active pub (starts with count `0` and `Short` queue).
+/// Returns an HTML admin card for HTMX (API clients may ignore the body).
+#[utoipa::path(
+    post,
+    path = "/pub/create",
+    tag = "Admin",
+    security(("admin_bearer" = []), ("admin_cookie" = [])),
+    request_body(content = CreatePub, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 200, description = "Pub created; returns rendered HTML card", content_type = "text/html"),
+        (status = 401, description = "Missing or invalid admin credentials"),
+        (status = 503, description = "Redis unavailable")
+    )
+)]
 pub async fn create_pub(
     _: AuthenticatedAdmin,
     State(AppState { mut con, .. }): State<AppState>,
@@ -339,17 +379,32 @@ pub async fn create_pub(
     Ok(pub_markup(&key, &new_pub))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 pub struct UpdatePubForm {
     key: Uuid,
     name: String,
     capacity: usize,
+    /// Hex color string, like `#F280A1`.
     color: String,
     queue: Queue,
     count: usize,
     count_key: String,
 }
 
+/// Update an existing pub's fields while preserving its `active` state.
+/// Returns an HTML partial for HTMX (API clients may ignore the body).
+#[utoipa::path(
+    post,
+    path = "/pub/update",
+    tag = "Admin",
+    security(("admin_bearer" = []), ("admin_cookie" = [])),
+    request_body(content = UpdatePubForm, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 200, description = "Pub updated; returns rendered HTML partial", content_type = "text/html"),
+        (status = 401, description = "Missing or invalid admin credentials"),
+        (status = 503, description = "Redis unavailable")
+    )
+)]
 //TODO: make the form not update volatile fields like count and queue, and allow partial updates
 pub async fn update_pub(
     _: AuthenticatedAdmin,
@@ -395,13 +450,27 @@ pub async fn update_pub(
     Ok(pub_admin_card_partial(&key, &updated_pub))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 pub struct ToggleActive {
     key: Uuid,
+    /// Whether the pub is visible on `/` and `/api/pubs` (defaults to `false` if omitted).
     #[serde(default)]
     active: bool,
 }
 
+/// Toggle whether a pub is shown on the public `/` page and `/api/pubs`.
+#[utoipa::path(
+    post,
+    path = "/pub/active",
+    tag = "Admin",
+    security(("admin_bearer" = []), ("admin_cookie" = [])),
+    request_body(content = ToggleActive, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 204, description = "Pub visibility updated"),
+        (status = 401, description = "Missing or invalid admin credentials"),
+        (status = 503, description = "Redis unavailable")
+    )
+)]
 pub async fn toggle_active(
     _: AuthenticatedAdmin,
     State(AppState { mut con, .. }): State<AppState>,
@@ -416,6 +485,21 @@ pub async fn toggle_active(
         })
 }
 
+/// Permanently delete a pub from Redis and broadcast its removal over SSE.
+#[utoipa::path(
+    delete,
+    path = "/pub/{key}",
+    tag = "Admin",
+    security(("admin_bearer" = []), ("admin_cookie" = [])),
+    params(
+        ("key" = Uuid, Path, description = "Pub UUID to delete")
+    ),
+    responses(
+        (status = 200, description = "Pub deleted (empty body so HTMX executes `hx-swap=\"delete\"`)"),
+        (status = 401, description = "Missing or invalid admin credentials"),
+        (status = 503, description = "Redis unavailable")
+    )
+)]
 pub async fn delete_pub(
     _: AuthenticatedAdmin,
     State(AppState { mut con, .. }): State<AppState>,
@@ -430,7 +514,7 @@ pub async fn delete_pub(
         })
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
 pub struct AdminPub {
     pub id: Uuid,
     pub name: String,
@@ -463,6 +547,17 @@ fn admin_pubs(pubs: &HashMap<Uuid, Pub>) -> Vec<AdminPub> {
         .collect()
 }
 
+/// List all pubs (both active and inactive) including their `count_key`.
+#[utoipa::path(
+    get,
+    path = "/api/admin/pubs",
+    tag = "Admin",
+    security(("admin_bearer" = []), ("admin_cookie" = [])),
+    responses(
+        (status = 200, description = "All pubs with admin fields", body = [AdminPub]),
+        (status = 401, description = "Missing or invalid admin credentials")
+    )
+)]
 pub async fn admin_pubs_json(
     _: AuthenticatedAdmin,
     State(state): State<AppState>,

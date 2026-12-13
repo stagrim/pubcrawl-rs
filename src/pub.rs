@@ -3,6 +3,7 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 use redis_derive::{FromRedisValue, ToRedisArgs};
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumIter};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize, FromRedisValue, ToRedisArgs, Clone, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub struct Pub {
     Display,
     PartialEq,
     Eq,
+    ToSchema,
 )]
 pub enum Queue {
     Short,

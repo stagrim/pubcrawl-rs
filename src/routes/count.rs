@@ -10,6 +10,7 @@ use maud::{Markup, html};
 use serde::Deserialize;
 use strum::IntoEnumIterator;
 use tower_cookies::{Cookie, Cookies, cookie::SameSite};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
@@ -100,7 +101,8 @@ fn login_markup(error: Option<&str>) -> Markup {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
+#[schema(as = CountLoginRequest)]
 pub struct LoginRequest {
     count_key: String,
 }
@@ -141,6 +143,17 @@ pub(crate) fn client_ip(headers: &HeaderMap, ConnectInfo(addr): ConnectInfo<Sock
         .unwrap_or_else(|| addr.ip().to_string())
 }
 
+/// Authenticate as a pub counter using a pub's `count_key` and set the `count_auth` cookie.
+/// Returns HTML for HTMX (API clients may ignore the body).
+#[utoipa::path(
+    post,
+    path = "/count/login",
+    tag = "Counter",
+    request_body(content = LoginRequest, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 200, description = "Sets `count_auth` cookie on valid key; returns HTML card or login error", content_type = "text/html")
+    )
+)]
 pub async fn login(
     State(mut state): State<AppState>,
     cookies: Cookies,
@@ -189,6 +202,16 @@ pub async fn login(
     }
 }
 
+/// Clear the `count_auth` cookie and log out the counter session.
+/// Returns HTML for HTMX (API clients may ignore the body).
+#[utoipa::path(
+    post,
+    path = "/count/logout",
+    tag = "Counter",
+    responses(
+        (status = 200, description = "Clears `count_auth` cookie and returns login HTML", content_type = "text/html")
+    )
+)]
 pub async fn logout(cookies: Cookies) -> impl IntoResponse {
     let mut cookie = Cookie::new(COUNT_COOKIE_NAME, "");
     cookie.set_path("/");
@@ -326,13 +349,27 @@ pub fn count_value_and_queue_partial(key: &Uuid, count: usize, queue: &Queue) ->
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 pub struct IncreaseRequest {
+    /// Amount to add or subtract (defaults to `1`; result is clamped at `0`).
     delta: Option<isize>,
 }
 
 const X_PUB_VERSION: HeaderName = HeaderName::from_static("x-pub-version");
 
+/// Adjust the authenticated pub's occupancy count by `delta` (clamped at 0).
+#[utoipa::path(
+    post,
+    path = "/pub/increase",
+    tag = "Counter",
+    security(("count_cookie" = [])),
+    request_body(content = IncreaseRequest, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 204, description = "Count updated", headers(("X-Pub-Version" = u64, description = "Global Redis pub_version committed for this change"))),
+        (status = 401, description = "Missing or invalid `count_auth` cookie"),
+        (status = 503, description = "Redis unavailable")
+    )
+)]
 pub async fn increase(
     AuthenticatedPub(key): AuthenticatedPub,
     State(AppState { mut con, .. }): State<AppState>,
@@ -353,11 +390,24 @@ pub async fn increase(
     Ok((StatusCode::NO_CONTENT, headers))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 pub struct QueueRequest {
     queue: Queue,
 }
 
+/// Set the authenticated pub's queue status (`Short`, `Medium`, or `Long`).
+#[utoipa::path(
+    post,
+    path = "/pub/set_queue",
+    tag = "Counter",
+    security(("count_cookie" = [])),
+    request_body(content = QueueRequest, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 204, description = "Queue updated"),
+        (status = 401, description = "Missing or invalid `count_auth` cookie"),
+        (status = 503, description = "Redis unavailable")
+    )
+)]
 pub async fn set_queue(
     AuthenticatedPub(key): AuthenticatedPub,
     State(AppState { mut con, .. }): State<AppState>,
